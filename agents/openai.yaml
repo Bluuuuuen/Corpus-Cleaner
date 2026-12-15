@@ -1,0 +1,3 @@
+interface:
+  display_name: "论文语料清洗"
+  short_description: "批量归档论文，核对原文、清洗文本和词次，生成可复查的语料库"

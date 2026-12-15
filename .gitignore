@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+input/*
+!input/*.md
+output/
+.DS_Store
