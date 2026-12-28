@@ -71,6 +71,45 @@ with tempfile.TemporaryDirectory() as tmp:
     assert '未匹配' in (out/'DEMO/2026/3/record.json').read_text(encoding='utf8')
     s = openpyxl.load_workbook(out/'元信息统计.xlsx').active
     assert s.max_row==4 and s['G2'].value==8, list(s.values)
+
+    # The review gate: nothing passes before every page and equation is answered.
+    def review(*args):
+        return subprocess.run([sys.executable,str(root/'scripts/review.py'),*args],capture_output=True,text=True,encoding='utf8')
+    doc = pymupdf.open()
+    doc.set_metadata({'title':'Equation test'})
+    page = doc.new_page()
+    put(38,100,'Abstract',9)
+    put(38,120,'A short abstract about energy in this test paper.',7.2)
+    put(38,200,'1. Introduction',8,'hebo')
+    put(38,220,'The energy of the body at rest is given by')
+    put(38,240,'E = mc')
+    put(38+pymupdf.get_text_length('E = mc',fontsize=8),237,'2',5.2)
+    put(270,240,'(1)')
+    put(38,260,'where the symbols have their usual meaning here.')
+    doc.save(root/'input/DEMO+2026-4.pdf')
+    assert run()==0
+    assert review('prepare','DEMO+2026-4').returncode==0
+    folder = out/'DEMO/2026/4'
+    assert list((folder/'review/overview').glob('*.png')) and list((folder/'review/sheets').glob('*.png'))
+    path = root/'reviewed/DEMO+2026-4.json'
+    answers = json.loads(path.read_text(encoding='utf8'))
+    result = review('check','DEMO+2026-4')
+    assert result.returncode==1 and '未核对' in result.stdout,result
+    item = result.stdout.split('公式 ')[1].split('（')[0]
+    answers.update(title='Equation test: renamed',pages={'1':{'ok':True}},items={item:{'text':'E = mv² (1)'}})
+    path.write_text(json.dumps(answers),encoding='utf8')
+    result = review('apply','DEMO+2026-4')
+    assert result.returncode==1 and '字符不符' in result.stdout,result     # a wrong letter is caught
+    answers['items'][item] = {'text':'E = mc² (1)','uncertain':'test'}
+    path.write_text(json.dumps(answers),encoding='utf8')
+    assert review('apply','DEMO+2026-4').returncode==2
+    del answers['items'][item]['uncertain']
+    path.write_text(json.dumps(answers),encoding='utf8')
+    result = review('apply','DEMO+2026-4')
+    assert result.returncode==0,result
+    assert '\nE = mc² (1)\n' in (folder/'Equation test - renamed.txt').read_text(encoding='utf8')
+    assert (folder/'清洗报告.md').exists()
+    assert run()==0
     pdf.write_bytes(b'conflict')
     assert run()!=0
     print('PASS')

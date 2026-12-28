@@ -140,8 +140,9 @@ TAILS = set('based dependent induced assisted driven free depth situ process pla
 
 class Hyphens:
     """Decide line-end hyphens from the spelling used elsewhere in the paper."""
-    def __init__(self, texts, known=()):
+    def __init__(self, texts, known=(), decided=None):
         self.known = known
+        self.decided = decided or {}
         body = ' '.join(re.sub(r'\S+-\s*$', ' ', t, flags=re.M) for t in texts).translate(LIGATURES).lower()
         self.words = Counter(re.findall(r'[^\W\d_]+', body))
         self.compounds = Counter(re.findall(r'[^\W\d_]+(?=-([^\W\d_]+))', body))
@@ -164,6 +165,9 @@ class Hyphens:
         if not left or not left[1].isalpha() or not right or not right[0][0].islower():
             return a+b
         l, r = left[1].lower(), right[0].lower()
+        choice = self.decided.get(left[1]+'-'+right[0])
+        if choice:
+            return a[:left.start()]+choice+b[right.end():]
         if r in ('or','and','to'):
             return a+' '+b          # suspended hyphen, as in one- or two-sided
         whole, pair = self.words[l+r] or int(l+r in self.known), self.pairs[l+'-'+r]
@@ -197,7 +201,25 @@ def pieces_of(page, number):
         if block['type'] != 0:
             continue
         groups = []
+        # An equation row glued to the end of a paragraph block starts a new piece.
+        rows = []
         for line in block['lines']:
+            y = (line['bbox'][1]+line['bbox'][3])/2
+            if rows and abs(y-rows[-1][0])<8:
+                rows[-1][1].append(line)
+            else:
+                rows.append((y,[line]))
+        cut = None
+        for _,row in reversed(rows[1:]):
+            text = plain(row)
+            big = any('Extension' in x['font'] or re.search('[∫∑√{⎧]', plain([{'spans':[x]}])) for l in row for x in l['spans'])
+            if '=' in text and big and len(text)<90 and not re.search(r'[A-Za-z]{4,}', text):
+                cut = row[0]
+            else:
+                break
+        parting = False
+        for line in block['lines']:
+            parting = parting or line is cut
             cs = [c for s in line['spans'] for c in s['chars'] if c['c'].strip()]
             if not cs or abs(line['dir'][1]) > .1:
                 continue
@@ -207,7 +229,11 @@ def pieces_of(page, number):
                          (NUMBERED.match(text) or STOP.match(text) or BACK.match(text)) and not text.endswith(('.',',',';'))))
             # A block may span both columns; keep the columns apart.
             apart = groups and len(text)>5 and all(line['bbox'][0]>l['bbox'][2]+25 or line['bbox'][2]<l['bbox'][0]-25 for l in groups[-1][0][-1:])
-            if apart:
+            if line is cut:
+                groups.append(([line],('row',None)))
+            elif parting:
+                groups[-1][0].append(line)
+            elif apart:
                 groups.append(([line],(alone, styled if alone else None)))
             elif groups and alone and styled and groups[-1][1]==(True,True) and NUMBERED.match(text):
                 groups.append(([line],(True,True)))
@@ -227,7 +253,7 @@ def pieces_of(page, number):
             total = sum(count.values())
             weight = lambda *k: sum(sum(1 for c in s['chars'] if c['c'].strip()) for s in spans if any(x in s['font'].lower() for x in k))/total
             xs = [l['bbox'] for l in lines]
-            out.append(dict(page=number, lines=len({round(l['bbox'][1]/3) for l in lines}), raw=lines, text=tidy(plain(lines)),
+            out.append(dict(ids=[f'{number}:{len(out)}'], page=number, lines=len({round(l['bbox'][1]/3) for l in lines}), raw=lines, text=tidy(plain(lines)),
                             box=(min(b[0] for b in xs),min(b[1] for b in xs),max(b[2] for b in xs),max(b[3] for b in xs)),
                             size=count.most_common(1)[0][0], styled=weight('bold','ital','-bd','-it'), bold=weight('bold','-bd')))
     return out
@@ -256,7 +282,8 @@ def merge_rows(pieces, width, body):
                     and (b[0]>=a[2]-6 or b[2]<=a[0]+6 or len(p['text'])<=12 or len(q['text'])<=12)
                     and not (q['styled']>.85 and NUMBERED.match(q['text']))):
                 q['raw'] = q['raw']+p['raw']
-                q['text'] += ' '+p['text']
+                q['ids'] = q['ids']+p['ids']
+                q['text'] = q['text']+' '+p['text'] if b[0]>=a[0] else p['text']+' '+q['text']
                 q['box'] = (min(a[0],b[0]),min(a[1],b[1]),max(a[2],b[2]),max(a[3],b[3]))
                 q['size'] = max(q['size'],p['size'])
                 q['lines'] = max(q['lines'],p['lines'])
@@ -283,9 +310,72 @@ def reading_order(pieces, width):
     return out
 
 
-def rebuild(doc, known=()):
-    """Return (clean text, review notes) for a text-layer article."""
-    notes = []
+# A script character with no base letter in front of it is usually misplaced.
+ORPHAN = re.compile(r'(?:^|(?<=[\s=+−/·×<>]))(?![⁰¹²³⁴⁵⁶⁷⁸⁹]+[A-Z])[⁰¹²³⁴-⁾₀-₎ₐ-ₜᵢ-ᵪᵃ-ᶿᴬ-ᵂ]'
+                    r'|(?:^|\s)[\u0300-\u036f]|[()\[\]] ?₍∞|[⎡⎢⎣⎤⎥⎦⎧⎨⎩⎛⎝⎞⎠]')
+
+
+def display(p):
+    """Tell a set-off equation from running text."""
+    chars = [c for c in chars_of(p['raw']) if c['c'].strip()]
+    math = sum('math' in c['font'].lower() or c['c'] in '=∑∫∂√' for c in chars)/(len(chars) or 1)
+    words = len(re.findall(r'[A-Za-z]{4,}', p['text']))
+    numbered = re.search(r'\(\d{1,3}[a-z]?\)\s*$', p['text'])
+    return bool(p['lines']<=8 and len(p['text'])<350 and words<8 and
+                (numbered and ('=' in p['text'] or math>.4) or p.get('math') or math>.4 or '=' in p['text'] and words<3))
+
+
+def group_equations(flow, width, strict):
+    """Review all fragments of one display equation, or matrix, together."""
+    side = lambda p: p['box'][0]>=width*.47
+    closed = lambda p: bool(re.search(r'\(\d{1,3}[a-z]?\)\s*$', p['text']))
+    small = lambda p: p['lines']<=8 and len(p['text'])<350 and not p.get('footnote') and not heading(p, strict)
+    groups = []
+    for p in flow:
+        p['shown'] = small(p) and (display(p) or bool(re.fullmatch(r'\(\d{1,3}[a-z]?\)', p['text'])))
+        if not p['shown']:
+            continue
+        for g in groups:
+            if g['side']!=side(p):
+                continue
+            overlap = min(g['y1'],p['box'][3])-max(g['y0'],p['box'][1])
+            number = re.fullmatch(r'\(\d{1,3}[a-z]?\)', p['text']) and not g['closed'] and -20<overlap
+            if overlap>2 or number or -9<overlap and p['box'][1]>g['y0'] and not g['closed'] and abs(p['box'][0]-g['x0'])<width*.4:
+                break
+        else:
+            g = dict(side=side(p),y0=p['box'][1],y1=p['box'][3],x0=p['box'][0],closed=False,members=[])
+            groups.append(g)
+        g['members'].append(p)
+        g['y0'], g['y1'] = min(g['y0'],p['box'][1]), max(g['y1'],p['box'][3])
+        g['closed'] = g['closed'] or closed(p)
+    # Short leftovers on the same rows belong to the equation as well.
+    for p in flow:
+        if p['shown'] or not small(p) or len(p['text'])>60:
+            continue
+        for g in groups:
+            if g['side']==side(p) and min(g['y1'],p['box'][3])-max(g['y0'],p['box'][1])>.5*(p['box'][3]-p['box'][1]):
+                p['shown'] = True
+                g['members'].append(p)
+                break
+    for g in groups:
+        first = min(g['members'], key=lambda p:next(n for n,q in enumerate(flow) if q is p))
+        for p in g['members']:
+            p['task'] = first['ids'][0]
+
+
+def rebuild(doc, known=(), config=None):
+    """Return (clean text, review notes, layout record) for a text-layer article.
+
+    config holds decisions made while comparing the output with the pages:
+    pieces to keep or drop, reading order, equations and hyphens.
+    """
+    config = config or {}
+    decisions = config.get('pages',{}).values()
+    keep = {i for d in decisions for i in d.get('keep',[])}
+    drop = {i for d in decisions for i in d.get('drop',[])}
+    drop |= {i for i,v in config.get('footnotes',{}).items() if v=='delete'}
+    items = config.get('items',{})
+    tasks, used, notes = {}, [], []
     sizes, every = Counter(), Counter()
     for page in doc:
         for b in page.get_text('dict')['blocks']:
@@ -300,12 +390,22 @@ def rebuild(doc, known=()):
     if not sizes:
         raise ValueError('无可用文字层')
     pages = [pieces_of(p, n) for n,p in enumerate(doc,1)]
+    every_piece = [p for ps in pages for p in ps]
+    known_ids = {i for p in every_piece for i in p['ids']}
+    for i in sorted((keep|drop)-known_ids):
+        notes.append([None,None,'核对配置中的版面块不存在',i])
+    pages = [[p for p in ps if p['ids'][0] not in drop] for ps in pages]
     # Body size: the size used by numbered headings and most prose.
     heads = Counter(p['size'] for ps in pages for p in ps if p['styled']>.85 and NUMBERED.match(p['text']) and len(p['text'])<200)
     top = sizes.most_common(1)[0][1]
     body = next((s for s,_ in heads.most_common(3) if sizes[s] > top*.2), sizes.most_common(1)[0][0])
     strict = bool(heads)
-    near = lambda p: abs(p['size']-body) < .45
+    def near(p):
+        if abs(p['size']-body) < .45:
+            return True
+        # Scripts can outnumber the full-size letters of an equation.
+        cs = [c for c in chars_of(p['raw']) if c['c'].strip()]
+        return '=' in p['text'] and p['size']<body and sum(abs(c['size']-body)<.45 for c in cs) > .25*len(cs)
 
     edges = Counter()
     key = lambda p: re.sub(r'\d+','#',p['text'])
@@ -314,7 +414,7 @@ def rebuild(doc, known=()):
     for ps in pages:
         edges.update({key(p) for p in ps if edge(p)})
     need = max(2, min(3, len(doc)))
-    pages = [[p for p in ps if not (edge(p) and (edges[key(p)]>=need or not near(p) or p['text'].isdecimal()))] for ps in pages]
+    pages = [[p for p in ps if p['ids'][0] in keep or not (edge(p) and (edges[key(p)]>=need or not near(p) or p['text'].isdecimal()))] for ps in pages]
 
     # The abstract ends where the first body heading starts.
     label = next((p for ps in pages[:3] for p in ps if ABSTRACT.match(p['text'])), None)
@@ -355,7 +455,7 @@ def rebuild(doc, known=()):
     if not start:
         notes.append([label['page'] if label else 1,None,'未定位首个正文标题，请核对正文起点'])
 
-    hyphens = Hyphens([p.get_text() for p in doc], known)
+    hyphens = Hyphens([p.get_text() for p in doc], known, config.get('hyphens'))
     lines = []
     def add(text, blank=False):
         if blank and lines:
@@ -371,6 +471,7 @@ def rebuild(doc, known=()):
                 if p is label and not text:
                     t = ABSTRACT.sub('', t, count=1)
                 text = hyphens.join(text, t)
+            used.append((p['ids'],p['page'],p['box'],'摘要'))
         if tidy(text): add(tidy(text))
 
     lefts = {}
@@ -390,7 +491,13 @@ def rebuild(doc, known=()):
         for f in boxes:
             notes.append([ps[0]['page'],None,'已删除术语或缩略语表，请核对'])
         for p in ps:
-            if id(p) in in_abstract or LEADERS.search(p['text']):
+            if id(p) in in_abstract:
+                continue
+            if p['ids'][0] in keep:
+                p['forced'] = True
+                kept.append(p)
+                continue
+            if LEADERS.search(p['text']):
                 continue
             if any(f[0]-1<=p['box'][0] and p['box'][2]<=f[2]+3 and f[1]-2<=p['box'][1] and p['box'][3]<=f[3]+3 for f in boxes):
                 continue
@@ -409,13 +516,20 @@ def rebuild(doc, known=()):
             if any(abs(p['box'][1]-q['box'][1])<14 and q['box'][0]-20<p['box'][0]<q['box'][2]+20 and q['lines']<=5 and len(q['text'])<160
                    and re.search(r'[=∑∫∏√]', q['text']) for q in kept):
                 kept.append(p)
-        kept = [p for p in merge_rows(kept, width, body) if near(p) or p.get('footnote')]
-        for p in reading_order(kept, width):
+        kept = [p for p in merge_rows(kept, width, body) if near(p) or p.get('footnote') or p.get('forced')]
+        flow = reading_order(kept, width)
+        order = config.get('pages',{}).get(str(ps[0]['page']) if ps else '',{}).get('order')
+        if order:
+            rank = {i:n for n,i in enumerate(order)}
+            flow.sort(key=lambda p:min((rank[i] for i in p['ids'] if i in rank), default=len(rank)))
+        group_equations(flow, width, strict)
+        for p in flow:
             if start and p['page']==start['page'] and p['text']==start['text']:
                 begun = True
             if not begun:
                 continue
-            if heading(p, strict):
+            here = (p['ids'],p['page'],p['box'])
+            if not p.get('forced') and heading(p, strict):
                 text = ''
                 for _,t in render(p['raw'], p['size']):
                     text = hyphens.join(text, t.strip())
@@ -437,8 +551,9 @@ def rebuild(doc, known=()):
                 else:
                     add(text, True)
                 previous = 'heading'
+                used.append((*here,'标题'))
                 continue
-            if skipping:
+            if skipping and not p.get('forced'):
                 continue
             if re.match(r'^(?:funding|declaration of|data availability|acknowledge?ments?)\b[^.]{0,40}[:.]', p['text'], re.I) and p['bold']>0:
                 notes.append([p['page'],None,'已删除非正文部分，请核对',p['text'][:80]])
@@ -448,11 +563,34 @@ def rebuild(doc, known=()):
                 text = ''
                 for _,t in render(p['raw'], p['size']):
                     text = hyphens.join(text, t.strip())
+                used.append((*here,'脚注'))
+                if config.get('footnotes',{}).get(p['ids'][0])!='keep':
+                    tasks[p['ids'][0]] = dict(kind='footnote',page=p['page'],box=p['box'],text=tidy(text),pieces=[p])
                 notes.append([p['page'],add(tidy(text)),'独立脚注，待确认，保留',tidy(text)[:120]])
                 previous = 'note'
                 continue
             left = lefts[int(p['box'][0]>=width*.47)]
             rows = [(x-left, t.strip()) for x,t in render(p['raw'], body) if t.strip()]
+            used.append((*here,'公式' if p['shown'] else '正文'))
+            if p['shown']:
+                plain_text = tidy(' '.join(t for _,t in rows))
+                task = tasks.setdefault(p['task'], dict(kind='formula',page=p['page'],box=p['box'],text='',pieces=[]))
+                a, b = task['box'], p['box']
+                task['box'] = (min(a[0],b[0]),min(a[1],b[1]),max(a[2],b[2]),max(a[3],b[3]))
+                task['text'] = (task['text']+'\n'+plain_text).strip()
+                task['pieces'].append(p)
+                task['line'] = task.get('line') or len(lines)+1
+                answer = items.get(p['task'],{})
+                if answer.get('text'):
+                    if p['task']==p['ids'][0]:
+                        given = [tidy(t) for t in answer['text'].split('\n') if t.strip()]
+                        if answer.get('join') and previous=='body':
+                            lines[-1] = tidy(lines[-1]+' '+' '.join(given))
+                            previous = 'body'
+                        else:
+                            lines.extend(given)
+                            previous = 'equation'
+                    continue
             math = sum(1 for c in chars_of(p['raw']) if 'math' in c['font'].lower() or c['c'] in '=∑∫∂√')
             total = sum(1 for c in p['text'] if c.strip()) or 1
             numbered = re.search(r'\((?:\d{1,3}[a-z]?)\)\s*$', p['text'])
@@ -468,7 +606,7 @@ def rebuild(doc, known=()):
                 if len(lines)>1 and not lines[-2]:
                     del lines[-2]
                 previous = 'body'
-            last = None
+            last, first = None, max(len(lines)-1,0)
             for i,(indent,text) in enumerate(rows):
                 ended = not lines or re.search(r'[.!?:;][”’")\]]*(?:[⁰¹²³⁴⁵⁶⁷⁸⁹]*)$', lines[-1])
                 capital = re.match(r'[A-Z“"‘(\[]', text)
@@ -489,9 +627,30 @@ def rebuild(doc, known=()):
                 previous, last = 'body', indent
                 if PRIVATE.search(text):
                     notes.append([p['page'],len(lines),'含无法识别的字符，请对照原页'])
+            answer = items.get(p['ids'][0],{})
+            for old,new in answer.get('fixes',{}).items():
+                n = sum(l.count(old) for l in lines[first:])
+                if n!=1:
+                    notes.append([p['page'],len(lines),'核对配置中的原文未匹配或不唯一',old[:120]])
+                    continue
+                lines[first:] = [l.replace(old,new) for l in lines[first:]]
+            if not p['shown']:
+                odd = [t for _,t in rows if ORPHAN.search(t) or PRIVATE.search(t)]
+                if odd or p.get('math'):
+                    tasks[p['ids'][0]] = dict(kind='inline',page=p['page'],box=p['box'],text='\n'.join(odd) or tidy(' '.join(t for _,t in rows)),pieces=[p],line=len(lines))
             if p.get('math'):
                 notes.append([p['page'],len(lines),'公式或分式，请核对结构与上下标',lines[-1][-120:]])
-    if hyphens.unsure:
-        notes.append([None,None,'断词依据不足，请核对连字符','; '.join(dict.fromkeys(hyphens.unsure))])
+    unsure = list(dict.fromkeys(hyphens.unsure))
+    if unsure:
+        notes.append([None,None,'断词依据不足，请核对连字符','; '.join(unsure)])
+    taken = {i for ids,*_ in used for i in ids}
+    # Limits and signs left out of the text still count as equation glyphs.
+    for t in tasks.values():
+        if t['kind']=='formula':
+            x0,y0,x1,y1 = t['box']
+            t['pieces'] += [p for p in every_piece if p['page']==t['page'] and p['ids'][0] not in taken and (len(p['text'])<=30 and not re.search(r'[A-Za-z]{4,}',p['text']) or len(p['text'])<60 and '=' in p['text'])
+                            and y0-3<(p['box'][1]+p['box'][3])/2<y1+3 and (p['box'][0]>=width*.47)==(x0>=width*.47)]
+    record = dict(tasks=tasks, used=used, hyphens=unsure, body=body, title=doc.metadata.get('title') or '',
+                  unused=[(p['ids'][0],p['page'],p['box'],p['text']) for p in every_piece if p['ids'][0] not in taken])
     text = '\n'.join(tidy(l) if l else '' for l in lines)
-    return re.sub(r'\n{3,}','\n\n',text).strip()+'\n', notes
+    return re.sub(r'\n{3,}','\n\n',text).strip()+'\n', notes, record

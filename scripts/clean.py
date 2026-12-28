@@ -54,7 +54,7 @@ def extract(pdf):
             if config and 'abstract' in config:
                 clean, review = reviewed.convert(doc,config), [[None,None,'已采用人工核对的版面与公式']]
             else:
-                clean, review = rebuild(doc,reviewed.DEHYPHENATE)
+                clean, review, _ = rebuild(doc,reviewed.DEHYPHENATE,config)
                 for old,new in (config or {}).get('replacements',{}).items():
                     if old not in clean:
                         review.append([None,None,'核对配置中的原文未匹配',old[:120]])
@@ -96,7 +96,8 @@ def build(pdf):
         (d/(name+'.txt')).write_bytes(t.encode())
     record = dict(title=title, journal=j, year=int(y), number=int(k), key=pdf.stem,
                   pdf=pdf.name, txt=name+'.txt', sha256=digest(pdf),
-                  raw_sha256=digest(rawdir/(name+'.txt')), review=review)
+                  raw_sha256=digest(rawdir/(name+'.txt')), clean_sha256=digest(directory/(name+'.txt')),
+                  status='已采用完整核对配置' if any('已采用人工核对' in n[2] for n in review) else '初稿，待核对', review=review)
     (directory/'record.json').write_text(json.dumps(record,ensure_ascii=False,indent=2),encoding='utf8')
 
 def index():

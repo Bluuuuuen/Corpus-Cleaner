@@ -2,22 +2,31 @@
 
 本目录存放逐篇核对后的配置，每篇论文一个 JSON 文件，文件名自定。程序按 `source_sha256` 匹配 PDF，仅对内容完全相同的文件生效。配置可能含有论文原文，默认不纳入 Git。
 
-新论文的核对方法：
-
-1. 运行程序，按 `record.json` 的 `review` 找到需核对的公式及其 TXT 行号。
-2. 对照 PDF 原页写出正确的公式，填入 `replacements`：左侧为自动输出的文字，右侧为核对后的文字。左侧应足够长，避免误改其他位置。
-3. `source_sha256` 取自 `record.json` 的 `sha256`。
-4. 将该篇已有的输出移至别处，连同 `元信息统计.xlsx` 一并备份，再重新运行。左侧文字未匹配时，`review` 会予以提示。
+由 `python scripts/review.py prepare` 创建，字段如下。版面块编号见页面标注图与任务清单。
 
 ```json
 {
-  "source_sha256": "record.json 中的 sha256",
-  "replacements": {
-    "自动输出的公式": "对照原页核对后的公式"
-  }
+  "source_sha256": "由程序填写",
+  "title": "论文首页的完整题名",
+  "pages": {
+    "1": {"ok": true},
+    "2": {"keep": ["2:7"], "drop": ["2:3"], "order": ["2:1", "2:7", "2:5"]}
+  },
+  "items": {
+    "4:3": {"text": "E = (a + b)/c (1)"},
+    "5:2": {"fixes": {"γ = ᵃ₍b₎.": "γ = a/b."}},
+    "6:1": {"ok": true},
+    "7:4": {"text": "…", "uncertain": "下标无法辨认"}
+  },
+  "hyphens": {"geome-tries": "geometries", "low-carbon": "low-carbon"},
+  "footnotes": {"2:30": "delete"},
+  "gaps": {"公式 (3) 未见于行末": "原文编号缺失"}
 }
 ```
 
-也可以直接修改输出的 TXT。重复运行不会覆盖已修改的文本，但修改不会用于重新转换。
+- `text` 以 `\n` 分行；公式夹在句子中时加 `"join": true`。
+- `note` 说明转写结果与 PDF 字符不符的原因。
+- `footnotes` 仅依用户决定填写 `keep` 或 `delete`。
+- `replacements` 可用于其他文字更正，左侧为自动输出的原文，右侧为更正。
 
 含有 `abstract`、`equations` 等字段的配置为完整配置，版面范围与公式均经逐篇核对，程序直接采用，不再自动判断版面。
