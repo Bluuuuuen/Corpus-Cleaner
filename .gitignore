@@ -4,3 +4,5 @@ input/*
 !input/*.md
 output/
 .DS_Store
+reviewed/*
+!reviewed/*.md

@@ -1,24 +1,23 @@
 """Local first-pass academic corpus builder."""
 import json, re, hashlib, os, shutil, sys
 from pathlib import Path
-from collections import Counter
 import pymupdf as fitz
 from openpyxl import Workbook, load_workbook
 from words import count_words
+from layout import rebuild
+import reviewed
 
 ROOT = Path(__file__).resolve().parents[1]
 IN = ROOT / 'input'
 OUT = ROOT / 'output'
 BOOK = OUT / '元信息统计.xlsx'
 HEAD = ['语料收集者','序号','论文名称','发表时间','期刊名称','字数/词数(未清洗)','字数/词数(清洗后)','属性','细分领域','备注','清洗后字符数（不含空白）','归档编号']
-END = re.compile(r'^(?:\d+[.)]?\s+)?(?:references|bibliography|参考文献|appendices|appendix(?:\s+[A-Z0-9])?|附录[A-Z0-9]?)(?:[.:：]\s*.*)?$',re.I)
-REVIEW = re.compile(r'^(?:[¹²³⁴⁵⁶⁷⁸⁹]|(?:\d+[.)]?\s+)?(?:acknowledg|credit\b|declaration|funding|data availability|author contributions|conflicts? of interest|supplementary|致谢|基金|利益冲突))',re.I)
 
 def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 def extract(pdf):
-    pages, raw, notes = [], [], []
+    raw, notes, scanned = [], [], []
     with fitz.open(pdf) as doc:
         first = doc[0].get_text('dict',flags=fitz.TEXTFLAGS_TEXT)
         spans = [s for b in first['blocks'] for l in b['lines'] for s in l['spans'] if s['text'].strip()]
@@ -27,14 +26,14 @@ def extract(pdf):
         title = (doc.metadata.get('title') or guess or pdf.stem).strip()
         for n,page in enumerate(doc,1):
             text = page.get_text()
-            lines = page.get_text(sort=True)
+            if not text.strip():
+                scanned.append(n)
             images = page.get_image_info()
             if images or not text.strip():
                 try:
                     tp = page.get_textpage_ocr(language=os.getenv('OCR_LANG','eng'),full=not text.strip())
                     enriched = page.get_text(textpage=tp)
                     if not text.strip():
-                        lines = enriched
                         text = enriched
                     elif enriched.startswith(text):
                         text = enriched
@@ -44,41 +43,32 @@ def extract(pdf):
                 except Exception as e:
                     notes.append([n,None,'图中文字未补齐 '+str(e)])
             raw.append(text)
-            pages.append([x.strip() for x in lines.splitlines() if x.strip()])
-    if not any(pages):
-        raise ValueError('无可提取文字，请安装 Tesseract 和语言包')
-    edges = Counter(x for p in pages for x in set(p[:2]+p[-2:]))
-    body, started, done = [], False, False
-    has_abs = any(re.match(r'^(?:a\s*b\s*s\s*t\s*r\s*a\s*c\s*t\b|摘要)',x,re.I) for p in pages for x in p)
-    if not has_abs:
-        notes.append([1,1,'未定位摘要，保留前置信息待核'])
-    for n,p in enumerate(pages,1):
-        for i,x in enumerate(p):
-            if done:
-                break
-            if (i<2 or i>=len(p)-2) and (edges[x]>=3 or x.isdecimal()):
-                continue
-            if not started and has_abs:
-                m = re.match(r'^(?:a\s*b\s*s\s*t\s*r\s*a\s*c\s*t\b|摘要)\s*[:：]?\s*(.*)',x,re.I)
-                if not m:
-                    continue
-                started = True
-                body.append('Abstract')
-                x = m[1]
-                if not x:
-                    continue
-            if END.fullmatch(x) or re.match(r'^(?:Appendix [A-Z]|附录[A-Z])\s+[A-Z\u4e00-\u9fff]',x):
-                notes.append([n,None,'截断位置请核对',x])
-                done = True
-                break
-            if re.match(r'^(?:key\s*words?\s*[:：]|关键词[:：]|(?:fig(?:ure)?\.?|table)\s*\d+[.:])',x,re.I):
-                continue
-            if REVIEW.match(x):
-                notes.append([n,len(body)+1,'待确认，保留',x])
-            body.append(x)
-    if not body or body==['Abstract']:
+        if not any(x.strip() for x in raw):
+            raise ValueError('无可提取文字，请安装 Tesseract 和语言包')
+        if len(scanned)==len(raw):
+            # A scan has no reliable coordinates for columns or scripts.
+            clean = '\n'.join(x.strip() for t in raw for x in t.splitlines() if x.strip())+'\n'
+            notes.append([1,1,'扫描件，仅输出 OCR 文字，须全文人工清洗'])
+        else:
+            config = reviewed.find(digest(pdf))
+            if config and 'abstract' in config:
+                clean, review = reviewed.convert(doc,config), [[None,None,'已采用人工核对的版面与公式']]
+            else:
+                clean, review = rebuild(doc,reviewed.DEHYPHENATE)
+                for old,new in (config or {}).get('replacements',{}).items():
+                    if old not in clean:
+                        review.append([None,None,'核对配置中的原文未匹配',old[:120]])
+                    clean = clean.replace(old,new)
+            notes += [[n,None,'扫描页未进入清洗文本，请人工补录'] for n in scanned]+review
+    if not clean.strip() or clean.strip()=='Abstract':
         raise ValueError('正文为空，请核对版面')
-    return title, '\f\n'.join(raw), '\n'.join(body)+'\n', notes
+    return title, '\f\n'.join(raw), clean, notes
+
+def filename(title):
+    """Keep the full title; replace only characters that file systems reject."""
+    name = re.sub(r'\s*:\s*',' - ',title)
+    name = re.sub(r'[<>"/\\|?*\x00-\x1f]',' ',name)
+    return re.sub(r'\s+',' ',name).strip(' .')
 
 def build(pdf):
     match = re.fullmatch(r'([A-Za-z0-9_-]+)\+(\d{4})-([1-9]\d*)',pdf.stem)
@@ -93,7 +83,11 @@ def build(pdf):
             return
         raise ValueError('编号冲突或上次输出不完整，未覆盖')
     title,raw,clean,review = extract(pdf)
-    name = re.sub(r'[\W_]+',' ',title).strip()[:80].strip() or pdf.stem
+    name = filename(title) or pdf.stem
+    if len((name+'.txt').encode())>255:
+        while len((name+'.txt').encode())>255:
+            name = name[:-1].rstrip()
+        review.append([1,None,'题名超出系统文件名长度上限，文件名已缩短'])
     directory.mkdir(parents=True)
     rawdir.mkdir(parents=True)
     shutil.copyfile(pdf,directory/pdf.name)
