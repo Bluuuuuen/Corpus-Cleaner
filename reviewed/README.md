@@ -16,7 +16,8 @@
     "4:3": {"text": "E = (a + b)/c (1)"},
     "5:2": {"fixes": {"γ = ᵃ₍b₎.": "γ = a/b."}},
     "6:1": {"ok": true},
-    "7:4": {"text": "…", "uncertain": "下标无法辨认"}
+    "7:4": {"text": "…", "uncertain": "下标无法辨认"},
+    "7:6": {"with": "7:4"}
   },
   "hyphens": {"geome-tries": "geometries", "low-carbon": "low-carbon"},
   "footnotes": {"2:30": "delete"},
@@ -25,7 +26,8 @@
 ```
 
 - `text` 以 `\n` 分行；公式夹在句子中时加 `"join": true`。
-- `note` 说明转写结果与 PDF 字符不符的原因。
+- `with` 表示该任务的内容已写入另一任务的 `text`，用于同一公式被拆分的情形。
+- `note` 说明转写结果与 PDF 字符或结构不符的原因。
 - `footnotes` 仅依用户决定填写 `keep` 或 `delete`。
 - `replacements` 可用于其他文字更正，左侧为自动输出的原文，右侧为更正。
 

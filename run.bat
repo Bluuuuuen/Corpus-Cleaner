@@ -1,11 +1,22 @@
 @echo off
+chcp 65001 >nul
 cd /d "%~dp0"
-if not exist .venv\Scripts\python.exe py -3 -m venv .venv || goto fail
-.venv\Scripts\python.exe -m pip install -r requirements.txt || goto fail
-.venv\Scripts\python.exe scripts\clean.py || goto fail
+set PY=.venv\Scripts\python.exe
+if exist %PY% goto ready
+for %%v in (3.13 3.12 3.11) do if not exist %PY% py -%%v -m venv .venv 2>nul
+if not exist %PY% python -c "import sys; sys.exit(not (3,11)<=sys.version_info[:2]<=(3,13))" 2>nul && python -m venv .venv
+if not exist %PY% goto nopython
+:ready
+%PY% -m pip install -q --disable-pip-version-check -r requirements.txt || goto nodeps
+%PY% scripts\clean.py
+set CODE=%ERRORLEVEL%
 pause
-exit /b 0
-:fail
-echo Check Python installation, internet and output/errors.log.
+exit /b %CODE%
+:nopython
+echo Python 3.11 - 3.13 not found. Install it from https://www.python.org/downloads/
+pause
+exit /b 1
+:nodeps
+echo Could not install the required packages. Check the internet connection and run again.
 pause
 exit /b 1

@@ -1,6 +1,7 @@
 """Rebuild reading order, paragraphs and scripts from PDF coordinates."""
 import re, unicodedata
 from collections import Counter
+import drawn
 
 SUB = dict(zip('0123456789+-−=()aeijklmnoprstuvxhβγρφχ', '₀₁₂₃₄₅₆₇₈₉₊₋₋₌₍₎ₐₑᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓₕᵦᵧᵨᵩᵪ'))
 SUP = dict(zip('0123456789+-−=()abcdefghijklmnoprstuvwxyz', '⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ'))
@@ -9,6 +10,8 @@ ACCENTS = {'¨':'\u0308','˙':'\u0307','ˇ':'\u030c','ˆ':'\u0302','˜':'\u0303'
 ACCENTS.update({c:c for c in '\u0300\u0301\u0302\u0303\u0304\u0305\u0307\u0308\u030c\u20d7\u20db'})
 LIGATURES = str.maketrans({'ﬁ':'fi','ﬂ':'fl','ﬀ':'ff','ﬃ':'ffi','ﬄ':'ffl','ﬅ':'st','ﬆ':'st'})
 SCRIPT_CAPS = 'ℬℰℱℋℐℒℳℛ'
+DOUBLE = dict(zip('CHNPQRZ','ℂℍℕℙℚℝℤ'))
+STYLED = re.compile(r'(MSBM|Blackboard)|EnglishScript|RSFS|EUSM|CM_Maths_Symbols|CMSY', re.I)
 LEADERS = re.compile(r'(?:\s?\.){6,}')
 PRIVATE = re.compile('[\ue000-\uf8ff\ufffd]')
 
@@ -17,6 +20,7 @@ NUMBERED = re.compile(r'^\d{1,2}(?:\.\d{1,2})*\.?\s+[^\W\d_]')
 FIRST = re.compile(r'^(?:1\.?\s+\S|introduction$|引言$)', re.I)
 CAPTION = re.compile(r'^(?:fig(?:ure)?s?\.?|table|scheme|图|表)\s*[A-Z]?\d+', re.I)
 LISTED = re.compile(r'^(?:[•●▪]|\(\d{1,2}\)|\d{1,2}[.)]|\([ivx]+\))\s')
+DASHED = re.compile(r'^(?:[-–]|[ivx]{1,4}\.)\s+[A-Z]')
 STOP = re.compile(r'^(?:\d+[.)]?\s+)?(?:references?|bibliography|参考文献|appendix|appendices|附录)(?![a-z])', re.I)
 BACK = re.compile(r'^(?:\d+[.)]?\s+)?(?:acknowledg|credit\b|declarations?\b|funding\b|data availability|'
                   r'(?:data and )?code availability|authors?[’\']?s? contributions?|conflicts? of interest|competing interest|'
@@ -29,6 +33,7 @@ def tidy(text):
     text = text.replace('\u00ad','').replace('\b','').replace('\ufeff','').replace('\u200b','').translate(LIGATURES)
     text = re.sub(r'\s+', ' ', text).strip()
     text = re.sub(r'\[\s+(\d)', r'[\1', text)
+    text = re.sub(r'(?<=[a-z]{3}) -(?=[a-z]{3})', '-', text)
     return unicodedata.normalize('NFC', re.sub(r'(\d)\s+\]', r'\1]', text))
 
 
@@ -36,7 +41,8 @@ def script(text, table):
     text = unicodedata.normalize('NFKC', text).replace(' ','')
     if text in '◦∘°':
         return '°'
-    if all(c in table or c in ',.′' for c in text):
+    text = text.replace('◦','°').replace('∘','°')
+    if all(c in table or c in ',.′\u0305' for c in text):
         return ''.join(table.get(c,c) for c in text)
     # Unicode lacks some script letters; the brackets mark the extent.
     return table['(']+text+table[')']
@@ -50,10 +56,14 @@ def chars_of(lines):
                 continue
             for c in s['chars']:
                 c = dict(c, size=s['size'], font=s['font'])
-                if 'STIXMathCalligraphy' in s['font'] and 0xe22d <= ord(c['c']) < 0xe22d+26:
+                if 'STIXMathCalligraphy' in s['font'] and len(c['c'])==1 and 0xe22d <= ord(c['c']) < 0xe22d+26:
                     letter = chr(ord(c['c'])-0xe22d+65)
                     holes = dict(zip('BEFHILMR', SCRIPT_CAPS))
                     c['c'] = holes.get(letter) or chr(0x1d49c+ord(letter)-65)
+                elif len(c['c'])==1 and 'A'<=c['c']<='Z' and STYLED.search(s['font']):
+                    double = STYLED.search(s['font'])[1]
+                    n = ord(c['c'])-65
+                    c['c'] = (DOUBLE.get(c['c']) or chr(0x1d538+n)) if double else dict(zip('BEFHILMR',SCRIPT_CAPS)).get(c['c']) or chr(0x1d49c+n)
                 x,y,x1,y1 = c['bbox']
                 if c['c'].isalpha() and x1-x < .01:
                     c['bbox'] = (x-.2,y,x1,y1)
@@ -90,6 +100,9 @@ def render(lines, base):
         middle = lambda c:(c['bbox'][0]+c['bbox'][2])/2
         for q in row:
             if q['c'] not in ACCENTS:
+                continue
+            if q['c']=='˜' and any(a['c'].isdigit() and -.5<a['bbox'][0]-q['bbox'][2]<1.5 for a in row):
+                q['c'] = '~'
                 continue
             near = [a for a in row if a['c'][:1].isalpha() and a['size']>=base*.9 and abs(middle(a)-middle(q))<base]
             if near:
@@ -158,7 +171,7 @@ class Hyphens:
         if soft:
             return a[:-1]+b
         if a.endswith(('–','—','/')) or b.startswith('-'):
-            return a+b
+            return a.rstrip()+b
         if not a.endswith('-'):
             return a+' '+b
         left, right = re.search(r'([^\W\d_]+)-$', a), re.match(r'[^\W\d_]+', b)
@@ -172,6 +185,8 @@ class Hyphens:
             return a+' '+b          # suspended hyphen, as in one- or two-sided
         whole, pair = self.words[l+r] or int(l+r in self.known), self.pairs[l+'-'+r]
         if whole or pair:
+            if whole and pair:
+                self.unsure.append(left[1]+'-'+right[0])    # the paper uses both forms
             return (a[:-1] if whole >= pair else a)+b
         # Two independent words suggest a compound; otherwise a split word.
         keep = (len(l)>2 and r in TAILS or self.words[l] and (r in TAILS or len(l)>2 and self.tails[r])
@@ -197,7 +212,9 @@ def heading(piece, strict):
 def pieces_of(page, number):
     """Split text blocks where a heading shares a block with other text."""
     out = []
-    for block in page.get_text('rawdict')['blocks']:
+    blocks = page.get_text('rawdict')['blocks']
+    drawn.restore(page, blocks, render)
+    for block in blocks:
         if block['type'] != 0:
             continue
         groups = []
@@ -213,7 +230,7 @@ def pieces_of(page, number):
         for _,row in reversed(rows[1:]):
             text = plain(row)
             big = any('Extension' in x['font'] or re.search('[∫∑√{⎧]', plain([{'spans':[x]}])) for l in row for x in l['spans'])
-            if '=' in text and big and len(text)<90 and not re.search(r'[A-Za-z]{4,}', text):
+            if ('=' in text and big or re.search('[⎧⎨⎩⎪]', text)) and len(text)<90 and not re.search(r'[A-Za-z]{4,}', text):
                 cut = row[0]
             else:
                 break
@@ -314,6 +331,9 @@ def reading_order(pieces, width):
 ORPHAN = re.compile(r'(?:^|(?<=[\s=+−/·×<>]))(?![⁰¹²³⁴⁵⁶⁷⁸⁹]+[A-Z])[⁰¹²³⁴-⁾₀-₎ₐ-ₜᵢ-ᵪᵃ-ᶿᴬ-ᵂ]'
                     r'|(?:^|\s)[\u0300-\u036f]|[()\[\]] ?₍∞|[⎡⎢⎣⎤⎥⎦⎧⎨⎩⎛⎝⎞⎠]')
 
+# Large signs inside running text have usually slipped in from an equation.
+STRAY = re.compile(r'[∫∑∏√⎪⏞⏟⎴⎵]|\u0305\u0305')
+
 
 def display(p):
     """Tell a set-off equation from running text."""
@@ -321,6 +341,8 @@ def display(p):
     math = sum('math' in c['font'].lower() or c['c'] in '=∑∫∂√' for c in chars)/(len(chars) or 1)
     words = len(re.findall(r'[A-Za-z]{4,}', p['text']))
     numbered = re.search(r'\(\d{1,3}[a-z]?\)\s*$', p['text'])
+    if re.search('[⎧⎨⎩⎪]', p['text']) and words<8:
+        return True         # one side of an equation given by cases
     return bool(p['lines']<=8 and len(p['text'])<350 and words<8 and
                 (numbered and ('=' in p['text'] or math>.4) or p.get('math') or math>.4 or '=' in p['text'] and words<3))
 
@@ -340,7 +362,8 @@ def group_equations(flow, width, strict):
                 continue
             overlap = min(g['y1'],p['box'][3])-max(g['y0'],p['box'][1])
             number = re.fullmatch(r'\(\d{1,3}[a-z]?\)', p['text']) and not g['closed'] and -20<overlap
-            if overlap>2 or number or -9<overlap and p['box'][1]>g['y0'] and not g['closed'] and abs(p['box'][0]-g['x0'])<width*.4:
+            runs_on = not g['closed'] and -20<overlap and re.match(r'\s*[−+=×·]', p['text']) and p['box'][1]>g['y0']
+            if overlap>2 or number or runs_on or -9<overlap and p['box'][1]>g['y0'] and not g['closed'] and abs(p['box'][0]-g['x0'])<width*.4:
                 break
         else:
             g = dict(side=side(p),y0=p['box'][1],y1=p['box'][3],x0=p['box'][0],closed=False,members=[])
@@ -426,9 +449,9 @@ def rebuild(doc, known=(), config=None):
                 break
         if start: break
     abstract = []
-    drawn = [frames(p) for p in doc]
+    ruled = [frames(p) for p in doc]
     if label:
-        rules = [y for y in drawn[label['page']-1][1] if y > label['box'][3]+30]
+        rules = [y for y in ruled[label['page']-1][1] if y > label['box'][3]+30]
         floor = min(rules, default=height)
         final = label['page'] if rules or not start else start['page']
         for ps in pages[label['page']-1:final]:
@@ -486,7 +509,7 @@ def rebuild(doc, known=(), config=None):
     for ps in pages:
         if done: break
         kept, spare = [], []
-        boxes = [f for f in drawn[ps[0]['page']-1][0] if any(f[0]<=p['box'][0] and f[1]-2<=p['box'][1]<=f[3] and p['box'][2]<=f[2]+3 and p['lines']<2
+        boxes = [f for f in ruled[ps[0]['page']-1][0] if any(f[0]<=p['box'][0] and f[1]-2<=p['box'][1]<=f[3] and p['box'][2]<=f[2]+3 and p['lines']<2
                  and re.match(r'nomenclature|abbreviations|list of|glossary|notation|symbols', p['text'], re.I) for p in ps)] if ps else []
         for f in boxes:
             notes.append([ps[0]['page'],None,'已删除术语或缩略语表，请核对'])
@@ -581,6 +604,8 @@ def rebuild(doc, known=(), config=None):
                 task['pieces'].append(p)
                 task['line'] = task.get('line') or len(lines)+1
                 answer = items.get(p['task'],{})
+                if answer.get('with') in items and items[answer['with']].get('text'):
+                    continue        # written out as part of another task
                 if answer.get('text'):
                     if p['task']==p['ids'][0]:
                         given = [tidy(t) for t in answer['text'].split('\n') if t.strip()]
@@ -601,6 +626,13 @@ def rebuild(doc, known=(), config=None):
                     notes.append([p['page'],len(lines),'含无法识别的字符，请对照原页'])
                 previous = 'equation'
                 continue
+            if p['shown'] and (p.get('math') or math/total>.4) and rows:
+                text = tidy(' '.join(t for _,t in rows))
+                if text:
+                    lines.append(text)
+                    previous = 'equation'
+                    notes.append([p['page'],len(lines),'公式或分式，请核对结构与上下标',text[-120:]])
+                continue
             if previous=='heading' and lines[-1].endswith('-') and rows and rows[0][1][:1].islower():
                 # A run-in list title that breaks mid-word is not a heading.
                 if len(lines)>1 and not lines[-2]:
@@ -612,7 +644,7 @@ def rebuild(doc, known=(), config=None):
                 capital = re.match(r'[A-Z“"‘(\[]', text)
                 if previous != 'body':
                     new = True
-                elif LISTED.match(text) and (ended or i==0):
+                elif LISTED.match(text) and (ended or i==0) or DASHED.match(text) and ended:
                     new = True
                 elif 4 < indent < 20 and (last is None or last < 3):
                     new = bool(ended and (capital or i))
@@ -635,7 +667,9 @@ def rebuild(doc, known=(), config=None):
                     continue
                 lines[first:] = [l.replace(old,new) for l in lines[first:]]
             if not p['shown']:
-                odd = [t for _,t in rows if ORPHAN.search(t) or PRIVATE.search(t)]
+                odd = [t for _,t in rows if ORPHAN.search(t) or PRIVATE.search(t) or STRAY.search(t)]
+                if not odd and drawn.marks_in(chars_of(p['raw'])):
+                    odd = [t for _,t in rows if re.search('[/√→\u0305]',t)]
                 if odd or p.get('math'):
                     tasks[p['ids'][0]] = dict(kind='inline',page=p['page'],box=p['box'],text='\n'.join(odd) or tidy(' '.join(t for _,t in rows)),pieces=[p],line=len(lines))
             if p.get('math'):
@@ -648,8 +682,10 @@ def rebuild(doc, known=(), config=None):
     for t in tasks.values():
         if t['kind']=='formula':
             x0,y0,x1,y1 = t['box']
+            signs = re.search('[∫∑∏]', t['text'])
+            reach = lambda p: 9 if signs and len(p['text'])<=4 and p['size']<body and p['box'][0]<x1 else 0
             t['pieces'] += [p for p in every_piece if p['page']==t['page'] and p['ids'][0] not in taken and (len(p['text'])<=30 and not re.search(r'[A-Za-z]{4,}',p['text']) or len(p['text'])<60 and '=' in p['text'])
-                            and y0-3<(p['box'][1]+p['box'][3])/2<y1+3 and (p['box'][0]>=width*.47)==(x0>=width*.47)]
+                            and y0-3-reach(p)<(p['box'][1]+p['box'][3])/2<y1+3+reach(p) and (p['box'][0]>=width*.47)==(x0>=width*.47)]
     record = dict(tasks=tasks, used=used, hyphens=unsure, body=body, title=doc.metadata.get('title') or '',
                   unused=[(p['ids'][0],p['page'],p['box'],p['text']) for p in every_piece if p['ids'][0] not in taken])
     text = '\n'.join(tidy(l) if l else '' for l in lines)

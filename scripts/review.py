@@ -10,7 +10,7 @@ import json, re, sys, unicodedata
 from collections import Counter
 from datetime import date
 import pymupdf as fitz
-import clean, reviewed
+import clean, drawn, reviewed
 from layout import chars_of, rebuild
 
 STATE = {0:'已完成核对', 1:'核对未完成', 2:'待人工确认'}
@@ -31,6 +31,7 @@ GUIDE = '''# {key} 核对任务
 
 查看 `review/sheets/` 中的截图。`formula` 填 `text`，写出整条公式的正确线性形式，多行公式以 `\\n` 分隔；公式夹在句子中时另加 `"join": true`。
 `inline` 填 `fixes`，左侧为 TXT 中唯一出现的原文，右侧为更正。自动结果正确时填 `{{"ok": true}}`。无法确认时加 `"uncertain": "原因"`。
+一条公式被拆成几个任务时，在其中一个任务中写出整条公式，其余任务填 `{{"with": "该任务编号"}}`。
 
 {items}
 
@@ -71,7 +72,7 @@ def answers_for(r):
 
 def letters(text):
     """Letters, digits and basic operators, ignoring position and style."""
-    text = unicodedata.normalize('NFKD', text.replace('ϕ','φ').replace('ϵ','ε').replace('µ','μ').replace('∆','Δ').replace('Ω','Ω').replace('ᐟ',''))
+    text = unicodedata.normalize('NFKD', text.replace('ϕ','φ').replace('ϵ','ε').replace('µ','μ').replace('∆','Δ').replace('Ω','Ω').replace('ᐟ','').replace('ɑ','α').replace('ʹ','').replace('exp','e'))
     return Counter(c for c in text if c.isalnum() or c in '=+∑∫')
 
 
@@ -91,6 +92,34 @@ def difference(task, answer):
     more, less = have-want, want-have
     say = lambda c:''.join(sorted(c.elements()))
     return '；'.join(x for x in (more and '多出 '+say(more), less and '缺少 '+say(less)) if x)
+
+
+def structure(task, answer):
+    """Compare fractions, bars and brackets with the lines drawn on the page."""
+    text = answer.get('text')
+    if text is None:
+        if 'fixes' not in answer:
+            return ''
+        # Only a correction that removes a mark can be judged here.
+        before, after = ''.join(answer['fixes']), ''.join(answer['fixes'].values())
+        lost = [name for name,signs in (('分式线','/∕÷ᐟ'),('上横线','\u0304\u0305'),('根号','√'))
+                if sum(before.count(c) for c in signs)>sum(after.count(c) for c in signs)]
+        return '更正后减少了'+'、'.join(lost) if lost else ''
+    flat = unicodedata.normalize('NFD',text)
+    marks = drawn.marks_in(c for p in task['pieces'] for c in chars_of(p['raw']))
+    # Slashes typed in the text layer are not fraction bars.
+    typed = sum(c['c'].count('/')+c['c'].count('∕') for p in task['pieces'] for c in chars_of(p['raw']) if not c.get('marks'))
+    found = []
+    have = sum(flat.count(c) for c in '/∕÷ᐟ')-typed
+    if have<marks['fraction']:
+        found.append(f"页面有 {marks['fraction']} 条分式线，转写只有 {max(have,0)} 个除号")
+    if marks['overbar'] and not re.search('[\u0304\u0305]',flat):
+        found.append(f"页面有 {marks['overbar']} 处上横线，转写中没有")
+    if flat.count('√')<marks['root']:
+        found.append(f"页面有 {marks['root']} 个根号，转写只有 {flat.count('√')} 个")
+    pairs = [(a,b,text.count(a),text.count(b)) for a,b in ('()','[]','₍₎','⁽⁾')]
+    found += [f'括号 {a}{b} 不成对（{m} 个与 {n} 个）' for a,b,m,n in pairs if m!=n]
+    return '；'.join(found)
 
 
 def numbering(text):
@@ -178,6 +207,7 @@ def prepare(d, r):
     if feet:
         body += '\n## 须由用户决定的脚注\n\n向用户展示原文，按其答复在 `footnotes` 中填写 `keep` 或 `delete`。\n\n'+'\n'.join(feet)+'\n'
     (out/'tasks.md').write_text(body,encoding='utf8')
+    print(f"{r['key']}：任务清单见 {(out/'tasks.md').relative_to(clean.ROOT).as_posix()}")
     print(f"{r['key']}：待核对 {len(pages)} 页、{len(open_items)} 条公式（{number} 张截图）、{len(words)} 个断词、{len(feet)} 条脚注")
 
 
@@ -196,12 +226,23 @@ def check(d, r, quiet=False):
             person.append(f"脚注 {i}（第 {t['page']} 页）待用户决定：{t['text'][:80]}")
             continue
         a = items.get(i)
+        joined = [j for j,b in items.items() if b.get('with')==i and j in info['tasks'] and j!=i]
+        if joined:
+            t = dict(t,pieces=t['pieces']+[p for j in joined for p in info['tasks'][j]['pieces']])
+        if a is not None and a.get('with'):
+            other = items.get(a['with'],{})
+            if a['with'] not in info['tasks'] or a['with']==i or not other.get('text') or t['kind']!='formula':
+                todo.append(f"公式 {i} 的 with 指向 {a['with']}，但该任务没有填写 text")
+            continue
         if a is None or not ({'ok','text','fixes','uncertain'} & set(a)):
             todo.append(f"公式 {i}（第 {t['page']} 页）未核对")
             continue
         gap = difference(t,a)
         if gap and not a.get('note'):
             todo.append(f"公式 {i}（第 {t['page']} 页）与 PDF 字符不符：{gap}。请重看截图；确认无误时在 note 中说明原因")
+        shape = structure(t,a)
+        if shape and not a.get('note'):
+            todo.append(f"公式 {i}（第 {t['page']} 页）结构不符：{shape}。请重看截图；确认无误时在 note 中说明原因")
         if a.get('uncertain'):
             person.append(f"公式 {i}（第 {t['page']} 页）：{a['uncertain']}")
     todo += [f'答案 {i} 没有对应任务，版面改动后须重新核对' for i in items if i not in info['tasks']
@@ -256,6 +297,7 @@ def apply(d, r):
 
 
 if __name__=='__main__':
+    clean.console()
     if len(sys.argv)<2 or sys.argv[1] not in ('prepare','apply','check'):
         raise SystemExit(__doc__)
     states = []

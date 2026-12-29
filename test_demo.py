@@ -3,6 +3,40 @@ import hashlib, json, shutil, tempfile, subprocess, sys
 from pathlib import Path
 import pymupdf, openpyxl
 
+def sample(path):
+    """One page with drawn marks: fractions, a radical, an overbar and an arrow."""
+    doc = pymupdf.open()
+    doc.set_metadata({'title':'Drawn marks'})
+    page = doc.new_page()
+    def put(x, y, text, size=8, font='helv'):
+        page.insert_text((x,y),text,fontsize=size,fontname=font)
+        return x+pymupdf.get_text_length(text,fontsize=size,fontname=font)
+    line = lambda x0,x1,y: page.draw_line((x0,y),(x1,y),width=.4)
+    put(38,100,'Abstract',9)
+    put(38,120,'A short abstract about energy in this test paper.',7.2)
+    put(38,200,'1. Introduction',8,'hebo')
+    put(38,220,'The rate of the process is given by the equation')
+    put(38,250,'k =')
+    line(54,put(54,245,'a + b'),247.5)
+    put(60,255.5,'c')
+    put(270,250,'(1)')
+    x = put(38,280,'where the mean velocity ')
+    line(x,put(x,280,'U'),273.2)
+    x = put(x+8,280,'is constant and A + B')
+    page.draw_line((x+3,277.8),(x+14,277.8),width=.4)
+    page.draw_polyline([(x+11,276.8),(x+14.5,277.8),(x+11,278.8)],closePath=True,fill=(0,0,0),width=.1)
+    x = put(x+17,280,'C holds.')
+    put(38,290,'This underlined sentence is not a fraction at all.')
+    line(38,put(38,300,'and the text goes on below it.'),291.5)
+    doc.save(path)
+
+if sys.argv[1:]==['sample']:
+    folder = Path(__file__).parent/'input'
+    folder.mkdir(exist_ok=True)
+    sample(folder/'DEMO+2026-1.pdf')
+    print('input/DEMO+2026-1.pdf')
+    sys.exit()
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     shutil.copytree(Path(__file__).parent/'scripts',root/'scripts')
@@ -109,6 +143,37 @@ with tempfile.TemporaryDirectory() as tmp:
     assert result.returncode==0,result
     assert '\nE = mc² (1)\n' in (folder/'Equation test - renamed.txt').read_text(encoding='utf8')
     assert (folder/'清洗报告.md').exists()
+    # Marks that the page draws as lines are restored and guarded.
+    sample(root/'input/DEMO+2026-5.pdf')
+    assert run()==0
+    text = (out/'DEMO/2026/5/Drawn marks.txt').read_text(encoding='utf8')
+    assert '\nk = (a + b)/c (1)\n' in text,text
+    assert 'velocity U\u0305 is constant and A + B → C holds.' in text,text
+    assert 'This underlined sentence is not a fraction at all. and the text goes on below it.' in text,text
+    assert review('prepare','DEMO+2026-5').returncode==0
+    path = root/'reviewed/DEMO+2026-5.json'
+    answers = json.loads(path.read_text(encoding='utf8'))
+    result = review('check','DEMO+2026-5').stdout
+    item = next(p.split('（')[0] for p in result.split('公式 ')[1:])
+    answers.update(items={item:{'text':'k = a + b c (1)'}})
+    path.write_text(json.dumps(answers),encoding='utf8')
+    assert '分式线' in review('apply','DEMO+2026-5').stdout          # a lost fraction bar is caught
+    answers.update(items={item:{'text':'k = (a + b/c (1)'}})
+    path.write_text(json.dumps(answers),encoding='utf8')
+    assert '不成对' in review('apply','DEMO+2026-5').stdout          # so is a lost bracket
+
+    # Wrong names are explained; a missing output file does not crash the run.
+    shutil.copyfile(root/'input/DEMO+2026-5.pdf',root/'input/DEMO 2026-06.pdf')
+    result = subprocess.run([sys.executable,str(root/'scripts/clean.py')],capture_output=True,text=True,encoding='utf8')
+    assert result.returncode==1 and 'DEMO+2026-6.pdf' in result.stdout and '初稿' in result.stdout,result
+    (root/'input/DEMO 2026-06.pdf').unlink()
+    assert run()==0
+    lost = out/'DEMO/2026/5/Drawn marks.txt'
+    text = lost.read_bytes()
+    lost.unlink()
+    result = subprocess.run([sys.executable,str(root/'scripts/clean.py')],capture_output=True,text=True,encoding='utf8')
+    assert result.returncode==1 and '输出文件缺失' in result.stdout and 'Traceback' not in result.stderr,result
+    lost.write_bytes(text)
     assert run()==0
     pdf.write_bytes(b'conflict')
     assert run()!=0

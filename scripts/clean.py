@@ -1,5 +1,5 @@
 """Local first-pass academic corpus builder."""
-import json, re, hashlib, os, shutil, sys
+import json, re, hashlib, os, shutil, sys, unicodedata
 from pathlib import Path
 import pymupdf as fitz
 from openpyxl import Workbook, load_workbook
@@ -13,11 +13,17 @@ OUT = ROOT / 'output'
 BOOK = OUT / '元信息统计.xlsx'
 HEAD = ['语料收集者','序号','论文名称','发表时间','期刊名称','字数/词数(未清洗)','字数/词数(清洗后)','属性','细分领域','备注','清洗后字符数（不含空白）','归档编号']
 
+def console():
+    """Print Chinese on any terminal, including older Windows code pages."""
+    for stream in (sys.stdout,sys.stderr):
+        if hasattr(stream,'reconfigure'):
+            stream.reconfigure(encoding='utf8',errors='replace')
+
 def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 def extract(pdf):
-    raw, notes, scanned = [], [], []
+    raw, notes, scanned, unread = [], [], [], []
     with fitz.open(pdf) as doc:
         first = doc[0].get_text('dict',flags=fitz.TEXTFLAGS_TEXT)
         spans = [s for b in first['blocks'] for l in b['lines'] for s in l['spans'] if s['text'].strip()]
@@ -41,8 +47,11 @@ def extract(pdf):
                         raise ValueError('OCR 排序与文字层不一致')
                     notes.append([n,None,'OCR 结果需核对'])
                 except Exception as e:
-                    notes.append([n,None,'图中文字未补齐 '+str(e)])
+                    unread.append((n,str(e)))
             raw.append(text)
+        for reason in dict.fromkeys(e for _,e in unread):
+            where = [n for n,e in unread if e==reason]
+            notes.append([where[0],None,'未清洗文本缺少图片内的文字',f"第 {'、'.join(map(str,where))} 页；{reason}"])
         if not any(x.strip() for x in raw):
             raise ValueError('无可提取文字，请安装 Tesseract 和语言包')
         if len(scanned)==len(raw):
@@ -70,10 +79,25 @@ def filename(title):
     name = re.sub(r'[<>"/\\|?*\x00-\x1f]',' ',name)
     return re.sub(r'\s+',' ',name).strip(' .')
 
+NAME = re.compile(r'([A-Za-z0-9_-]+)\+([0-9]{4})-([1-9][0-9]*)')
+
+def advice(stem):
+    """Explain why a file name is rejected and suggest a valid one if possible."""
+    text = unicodedata.normalize('NFKC',stem).replace('–','-').replace('—','-').replace('−','-')
+    tidy = re.sub(r'\s*([+-])\s*',r'\1',text.strip())
+    tidy = re.sub(r'^([A-Za-z0-9_-]+?)[\s_-]+((?:19|20)\d{2}-\d+)$',r'\1+\2',tidy)
+    tidy = re.sub(r'-0+([1-9]\d*)$',r'-\1',tidy)
+    tidy = re.sub(r'^([A-Za-z0-9_ -]+)\+',lambda m:m[1].replace(' ','')+'+',tidy)
+    if NAME.fullmatch(tidy):
+        return f'文件名不符合规则，建议改为 {tidy}.pdf'
+    if re.search('[\u3400-\u9fff]',text):
+        return '文件名不符合规则：期刊简称不能含中文。格式为 期刊简称+年份-编号.pdf，如 IJMTM+2026-1.pdf'
+    return '文件名不符合规则。格式为 期刊简称+年份-编号.pdf，如 IJMTM+2026-1.pdf'
+
 def build(pdf):
-    match = re.fullmatch(r'([A-Za-z0-9_-]+)\+(\d{4})-([1-9]\d*)',pdf.stem)
+    match = NAME.fullmatch(pdf.stem)
     if not match:
-        raise ValueError('需按 DEMO+2026-1.pdf 命名')
+        raise ValueError(advice(pdf.stem))
     j,y,k = match.groups()
     directory = OUT/j/y/k
     rawdir = OUT/('【未清洗】'+j)/y/k
@@ -81,11 +105,18 @@ def build(pdf):
         dest = directory/pdf.name
         if dest.exists() and digest(dest)==digest(pdf) and (directory/'record.json').exists():
             return
-        raise ValueError('编号冲突或上次输出不完整，未覆盖')
+        if dest.exists() and digest(dest)!=digest(pdf):
+            raise ValueError('编号已被另一篇论文使用，请换一个编号')
+        raise ValueError(f'上次输出不完整，未覆盖。请检查 output/{j}/{y}/{k}，确认无需保留后将该文件夹及【未清洗】中的同名文件夹移走，再重新运行')
     title,raw,clean,review = extract(pdf)
     name = filename(title) or pdf.stem
-    if len((name+'.txt').encode())>255:
-        while len((name+'.txt').encode())>255:
+    # Windows also limits the whole path unless long paths are enabled.
+    room = 255-len(str(rawdir))-len('/.txt') if os.name=='nt' else 255
+    if room<40:
+        raise ValueError('工具所在文件夹的路径过长，请移到较短的路径，如 C:\\Corpus')
+    too_long = lambda n: len((n+'.txt').encode())>255 or len(n)>room
+    if too_long(name):
+        while too_long(name):
             name = name[:-1].rstrip()
         review.append([1,None,'题名超出系统文件名长度上限，文件名已缩短'])
     directory.mkdir(parents=True)
@@ -112,6 +143,9 @@ def index():
         r = json.loads(path.read_text(encoding='utf8'))
         d = path.parent
         raw = OUT/('【未清洗】'+r['journal'])/d.parent.name/d.name/r['txt']
+        gone = [str(p.relative_to(OUT)) for p in (raw,d/r['pdf'],d/r['txt']) if not p.exists()]
+        if gone:
+            raise ValueError('输出文件缺失，未更新台账：'+'、'.join(gone))
         if digest(raw)!=r['raw_sha256'] or digest(d/r['pdf'])!=r['sha256']:
             raise ValueError('原始文件变化 '+str(d))
         clean = (d/r['txt']).read_text(encoding='utf8')
@@ -136,26 +170,46 @@ def index():
     book.save(tmp)
     assert load_workbook(tmp).worksheets[0].max_row==len(data)+1
     tmp.replace(BOOK)
-    print('已登记',len(data),'篇，请检查各篇 record.json 和元信息表。')
+    return [(r['key'],r['status']) for r,_,_ in data]
+
+def summary(states, errors, seen):
+    """Say plainly which texts are ready and what to do with the drafts."""
+    if not seen:
+        print('input 文件夹中没有 PDF。请放入按 期刊简称+年份-编号.pdf 命名的论文后重新运行。')
+    ready = ('已采用完整核对配置','已完成核对')
+    drafts = [k for k,s in states if s not in ready]
+    print(f'\n共登记 {len(states)} 篇：已核对 {len(states)-len(drafts)} 篇，初稿 {len(drafts)} 篇。结果在 output 文件夹。')
+    if drafts:
+        print('初稿：'+'、'.join(drafts[:20])+(' 等' if len(drafts)>20 else ''))
+        print('【注意】初稿中的公式和断词尚未核对，不能直接作为正式语料。')
+        print('下一步：用能运行命令并查看图片的 AI 工具打开本文件夹，输入：')
+        print('  请阅读 SKILL.md，处理 input 中的论文，逐页逐条核对，直至 review.py check 通过。')
+    if errors:
+        print(f'\n未处理 {len(errors)} 个文件：')
+        print(*('  '+e for e in errors),sep='\n')
 
 if __name__=='__main__':
+    console()
     IN.mkdir(exist_ok=True)
     OUT.mkdir(exist_ok=True)
-    seen = set()
-    errors = []
+    seen, errors, states = set(), [], []
     while True:
-        batch = [p for p in IN.rglob('*') if p.is_file() and p.suffix.lower()=='.pdf' and p not in seen]
+        batch = sorted(p for p in IN.rglob('*') if p.is_file() and p.suffix.lower()=='.pdf' and not p.name.startswith('._') and p not in seen)
         if not batch:
             break
         for pdf in batch:
             seen.add(pdf)
+            print('处理',pdf.name,flush=True)
             try:
                 build(pdf)
             except Exception as e:
-                errors.append(f'{pdf.name}  {e}')
-        index()
-    if not seen:
-        index()
+                errors.append(f'{pdf.name}：{e}')
+    try:
+        states = index()
+    except PermissionError:
+        errors.append('元信息统计.xlsx：文件正被占用，请关闭 Excel 后重新运行')
+    except ValueError as e:
+        errors.append(f'元信息统计.xlsx：{e}')
     (OUT/'errors.log').write_text('\n'.join(errors),encoding='utf8')
-    print(*errors,sep='\n')
+    summary(states,errors,seen)
     sys.exit(bool(errors))

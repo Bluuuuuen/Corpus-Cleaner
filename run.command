@@ -1,6 +1,19 @@
 #!/bin/sh
-set -e
-cd "$(dirname "$0")"
-test -x .venv/bin/python || python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python scripts/clean.py
+cd "$(dirname "$0")" || exit 1
+PY=.venv/bin/python
+if ! test -x $PY; then
+  for p in python3.13 python3.12 python3.11 python3; do
+    if command -v $p >/dev/null 2>&1 && $p -c 'import sys; sys.exit(not (3,11)<=sys.version_info[:2]<=(3,13))' 2>/dev/null; then
+      $p -m venv .venv && break
+    fi
+  done
+fi
+if ! test -x $PY; then
+  echo "未找到 Python 3.11 至 3.13，请先从 https://www.python.org/downloads/ 安装。"
+  exit 1
+fi
+if ! $PY -m pip install -q --disable-pip-version-check -r requirements.txt; then
+  echo "依赖安装失败，请检查网络后重新运行。"
+  exit 1
+fi
+$PY scripts/clean.py
