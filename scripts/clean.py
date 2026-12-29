@@ -1,11 +1,12 @@
 """Local first-pass academic corpus builder."""
 import tempfile, zipfile
+from collections import Counter
 import json, re, hashlib, os, shutil, sys, unicodedata
 from pathlib import Path
 import pymupdf as fitz
 from openpyxl import Workbook, load_workbook
 from words import count_words
-from layout import rebuild
+from layout import LIGATURES, rebuild
 import reviewed
 import ocr_setup
 
@@ -52,14 +53,46 @@ def verify(d,r):
         raise ValueError('原始文件变化 '+str(d))
     return raw
 
+def title_of(doc):
+    """The title as printed; file metadata is used only if the page confirms it."""
+    page = doc[0]
+    letters = lambda t: re.sub(r'[\W_]','',unicodedata.normalize('NFKC',t)).lower()
+    rows = []
+    for b in page.get_text('dict',flags=fitz.TEXTFLAGS_TEXT)['blocks']:
+        for l in b['lines']:
+            spans = [s for s in l['spans'] if s['text'].strip()]
+            label = re.fullmatch(r'(?:research |original |mini |full )*(?:article|review|paper|communication|open(?: access)?)',''.join(s['text'] for s in spans).strip(),re.I)
+            if spans and not label and abs(l['dir'][1])<.1:
+                rows.append((round(max(s['size'] for s in spans),1),l['bbox'],''.join(s['text'] for s in l['spans']).strip()))
+    amount = Counter()
+    for size,_,t in rows:
+        amount[size] += len(t)
+    usual = amount.most_common(1)[0][0] if amount else 0
+    printed = short = ''
+    for size in sorted((z for z in amount if z>usual*1.1),reverse=True):
+        # The largest type may be a journal name or a label such as OPEN.
+        lines = [r for r in rows if r[0]>=size*.94 and r[0]<=size*1.02]
+        lines.sort(key=lambda r:(round(r[1][1]/4),r[1][0]))
+        text = ''
+        for _,_,t in lines:
+            text = text[:-1]+t if text.endswith('\u00ad') else text+t if re.search(r'\w[-–]$',text) else text+' '+t
+        text = re.sub(r'\s+',' ',text.replace('\u00ad','').translate(LIGATURES)).strip()
+        if len(text.split())>3 and len(text)>20:
+            printed = text
+            break
+        if len(text.split())>1:
+            short = short or text
+    printed = printed or short
+    stored = re.sub(r'\s+',' ',doc.metadata.get('title') or '').strip()
+    known = len(stored.split())>3 and letters(stored) in letters(page.get_text()) and not re.search(r'&\w+;|<\w+>|^doi',stored)
+    longer = printed and letters(stored).startswith(letters(printed))
+    return stored if (known or longer) and letters(stored)!=letters(printed) else printed or stored
+
+
 def extract(pdf):
     raw, notes, scanned, unread = [], [], [], []
     with fitz.open(pdf) as doc:
-        first = doc[0].get_text('dict',flags=fitz.TEXTFLAGS_TEXT)
-        spans = [s for b in first['blocks'] for l in b['lines'] for s in l['spans'] if s['text'].strip()]
-        size = max((s['size'] for s in spans),default=0)
-        guess = ' '.join(s['text'].strip() for s in spans if s['size']>=size*.94)
-        title = (doc.metadata.get('title') or guess or pdf.stem).strip()
+        title = title_of(doc) or pdf.stem
         for n,page in enumerate(doc,1):
             text = page.get_text()
             if not text.strip():

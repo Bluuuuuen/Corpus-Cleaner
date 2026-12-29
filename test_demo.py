@@ -30,6 +30,41 @@ def sample(path):
     line(38,put(38,300,'and the text goes on below it.'),291.5)
     doc.save(path)
 
+def other_layout(path):
+    """Larger headings, an abstract without a label and a table in body-size type."""
+    doc = pymupdf.open()
+    page = doc.new_page()
+    def put(y, text, size=9, font='helv', x=50):
+        page.insert_text((x,y),text,fontsize=size,fontname=font)
+    def lines(y, *texts):
+        for i,t in enumerate(texts):
+            put(y+i*11,t)
+    put(60,'Hydrogen transport in thin polymer films',18,'hebo')
+    put(82,'Ann Author and Ben Writer')
+    lines(120,'This work studies how hydrogen moves through thin polymer films and why the rate depends on',
+              'the thickness of the film. The measurements show that the rate falls as the films become',
+              'thicker, and a simple model explains the trend for all of the films that were tested here.',
+              'The findings help in choosing a film for storage tanks, pipes and other parts in daily use.')
+    put(180,'Introduction',12,'hebo')
+    lines(200,'Polymer films are used in many devices because they are light, cheap and easy to shape into',
+              'parts. Their use with hydrogen is limited by leakage, which has been measured many times.')
+    put(245,'Results and discussion',12,'hebo')
+    lines(265,'The films were tested at room temperature and the results are listed in Table 1 for all of',
+              'the samples. The rate falls with thickness, as the model in the previous section predicts.')
+    put(300,'Table 1. Rates measured for the films.',8)
+    for y in (306,320,346):
+        page.draw_line((50,y),(500,y),width=.6)
+    for y,row in ((316,('Sample','Thickness','Rate')),(331,('Film alpha','12','0.41')),(342,('Film beta','24','0.22'))):
+        for x,t in zip((55,220,380),row):
+            put(y,t,x=x)
+    put(380,'Conclusions',12,'hebo')
+    lines(400,'Thicker films leak less hydrogen, and the simple model gives the right trend for each film.')
+    put(430,'Data availability',12,'hebo')
+    lines(450,'The data are available from the authors on request.')
+    put(480,'References',12,'hebo')
+    put(500,'1. Author, A. An excluded reference. J. Test 1, 1-2 (2020).',7)
+    doc.save(path)
+
 if sys.argv[1:]==['sample']:
     folder = Path(__file__).parent/'input'
     folder.mkdir(exist_ok=True)
@@ -100,7 +135,8 @@ with tempfile.TemporaryDirectory() as tmp:
                    'as detailed in Appendix A and Fig. 1 of the paper [1].\n'
                    'The right column follows the left one, as CO₂ is released.\n\n2. Conclusion\n'
                    'The last paragraph closes the article body.\n'),clean
-    other = (out/'DEMO/2026/3/Reviewed paper.txt').read_text(encoding='utf8')
+    # The printed title wins over file metadata that the page does not confirm.
+    other = (out/'DEMO/2026/3/Low-carbon fuels.txt').read_text(encoding='utf8')
     assert other==clean.replace('CO₂ is','CO₂ was')
     assert '未匹配' in (out/'DEMO/2026/3/record.json').read_text(encoding='utf8')
     s = openpyxl.load_workbook(out/'元信息统计.xlsx').active
@@ -164,6 +200,16 @@ with tempfile.TemporaryDirectory() as tmp:
     book = openpyxl.load_workbook(out/'元信息统计.xlsx')
     assert book.active['C5'].value=='Equation test: renamed'
     assert book.active['M2'].value=='我的备注' and book.active['J2'].value=='保留'
+    # A layout of another publisher.
+    other_layout(root/'input/DEMO+2026-6.pdf')
+    assert run()==0
+    text = (out/'DEMO/2026/6/Hydrogen transport in thin polymer films.txt').read_text(encoding='utf8')
+    assert text.startswith('Abstract\nThis work studies') and text.rstrip().endswith('the right trend for each film.'),text
+    assert [x for x in text.split('\n') if x and len(x)<30]==['Abstract','Introduction','Results and discussion','Conclusions'],text
+    assert 'Film alpha' not in text and 'Rates measured' not in text and 'Ann Author' not in text,text
+    assert '摘要由程序按版面推定' in (out/'DEMO/2026/6/record.json').read_text(encoding='utf8')
+    assert review('prepare','DEMO+2026-6').returncode==0
+    assert '按版面推定' in (out/'DEMO/2026/6/review/tasks.md').read_text(encoding='utf8')
     dest=root/'交付'
     assert tool('export',str(dest)).returncode==0
     assert len(list(dest.rglob('*.pdf')))==1

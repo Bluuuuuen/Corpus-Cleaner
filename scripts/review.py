@@ -222,6 +222,9 @@ def prepare(d, r):
                         items='\n'.join(listing) or '无', hyphens='、'.join(f'`{w}`' for w in words) or '无')
     if feet:
         body += '\n## 须由用户决定的脚注\n\n向用户展示原文，按其答复在 `footnotes` 中填写 `keep` 或 `delete`。\n\n'+'\n'.join(feet)+'\n'
+    doubts = [f'- 第 {n[0]} 页，{n[2]}：{n[3]}' for n in notes if len(n)>3 and any(k in n[2] for k in ('成段文字','推定','字号较小','表格内容'))]
+    if doubts:
+        body = body.replace('\n待核对页：','\n下列判断由程序作出，须优先对照原页：\n\n'+'\n'.join(doubts)+'\n\n待核对页：',1)
     (out/'tasks.md').write_text(body,encoding='utf8')
     print(f"{r['key']}：任务清单见 {(out/'tasks.md').relative_to(clean.ROOT).as_posix()}")
     print(f"{r['key']}：待核对 {len(pages)} 页、{len(open_items)} 条公式（{number} 张截图）、{len(words)} 个断词、{len(feet)} 条脚注")

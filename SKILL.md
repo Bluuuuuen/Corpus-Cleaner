@@ -22,8 +22,9 @@ description: 将学术论文 PDF 转换为语料库用的清洗文本，逐页�
 1. 运行 `.venv/bin/python scripts/review.py prepare`。处理单篇时在末尾加编号，如 `IJMTM+2026-1`。
 2. 阅读该篇的 `review/tasks.md`，查看 `review/overview/` 的全部拼图。看不清的页面查看 `review/pages/`。
 3. 逐页确认：绿框包含全部摘要与正文，不含图注、表格、页眉、附录、声明和参考文献；编号顺序与阅读顺序一致。在 `reviewed/<编号>.json` 的 `pages` 中逐页填写结果。未看过的页面不得填写 `ok`。
-4. 依据首页填写 `title`，保留连字符、冒号和大小写。
-5. 若有 `keep`、`drop` 或 `order`，先运行 `apply`，再运行 `prepare`，以更新公式任务。
+4. 逐条核对 `tasks.md` 所列由程序作出的判断。遇“有成段文字未收入”，对照原页，属于正文的加入 `keep`；遇“按版面推定”的摘要或正文起点、“字号较小的段落”和“已略去表格内容”，确认判断是否正确。
+5. 依据首页填写 `title`，保留连字符、冒号和大小写。
+6. 若有 `keep`、`drop` 或 `order`，先运行 `apply`，再运行 `prepare`，以更新公式任务。
 
 ### 3. 核对公式
 
