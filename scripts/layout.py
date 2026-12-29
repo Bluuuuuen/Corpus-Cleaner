@@ -199,7 +199,7 @@ def heading(piece, strict):
     text = piece['text']
     if len(text) > 200 or CAPTION.match(text):
         return False
-    exact = r'(?:references?|bibliography|参考文献|appendix(?: [A-Z\d])?|附录 ?[A-Z\d]?|acknowledge?ments?|funding|introduction|引言|致谢)'
+    exact = r'(?:references?|bibliography|参考文献|appendices|appendix(?: [A-Z\d])?|附录 ?[A-Z\d]?|acknowledge?ments?|funding|introduction|引言|致谢)'
     known = STOP.match(text) or BACK.match(text) or FIRST.match(text)
     if piece['styled'] > .85:
         return bool(NUMBERED.match(text) or known or piece['bold'] > .85 and len(text) < 120 and not LISTED.match(text)
@@ -587,9 +587,10 @@ def rebuild(doc, known=(), config=None):
                 for _,t in render(p['raw'], p['size']):
                     text = hyphens.join(text, t.strip())
                 used.append((*here,'脚注'))
+                line = add(tidy(text))
                 if config.get('footnotes',{}).get(p['ids'][0])!='keep':
-                    tasks[p['ids'][0]] = dict(kind='footnote',page=p['page'],box=p['box'],text=tidy(text),pieces=[p])
-                notes.append([p['page'],add(tidy(text)),'独立脚注，待确认，保留',tidy(text)[:120]])
+                    tasks[p['ids'][0]] = dict(kind='footnote',line=line,page=p['page'],box=p['box'],text=tidy(text),pieces=[p])
+                    notes.append([p['page'],line,'独立脚注，待确认，保留',tidy(text)])
                 previous = 'note'
                 continue
             left = lefts[int(p['box'][0]>=width*.47)]

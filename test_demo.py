@@ -106,6 +106,18 @@ with tempfile.TemporaryDirectory() as tmp:
     s = openpyxl.load_workbook(out/'元信息统计.xlsx').active
     assert s.max_row==4 and s['G2'].value==8, list(s.values)
 
+    def tool(*args):
+        return subprocess.run([sys.executable,str(root/'scripts/tools.py'),*args],capture_output=True)
+    assert tool('preflight').returncode==0
+    assert tool('export',str(root/'empty')).returncode!=0
+    assert not (root/'empty').exists()
+    assert 'Test paper' in (out/'批次概览.html').read_text(encoding='utf8')
+    book = openpyxl.load_workbook(out/'元信息统计.xlsx')
+    book.active['M1']='自定义'
+    book.active['M2']='我的备注'
+    book.active['J2']='保留'
+    book.save(out/'元信息统计.xlsx')
+
     # The review gate: nothing passes before every page and equation is answered.
     def review(*args):
         return subprocess.run([sys.executable,str(root/'scripts/review.py'),*args],capture_output=True,text=True,encoding='utf8')
@@ -130,6 +142,12 @@ with tempfile.TemporaryDirectory() as tmp:
     result = review('check','DEMO+2026-4')
     assert result.returncode==1 and '未核对' in result.stdout,result
     item = result.stdout.split('公式 ')[1].split('（')[0]
+    answers.update(title='Equation test',pages={'1':{}},items={item:{'ok':False}})
+    path.write_text(json.dumps(answers),encoding='utf8')
+    invalid = review('check','DEMO+2026-4')
+    assert invalid.returncode==1 and '版面未核对' in invalid.stdout and '公式 ' in invalid.stdout,invalid
+    assert review('prepare','DEMO+2026-4').returncode==0
+    assert list((folder/'review/sheets').glob('*.png'))
     answers.update(title='Equation test: renamed',pages={'1':{'ok':True}},items={item:{'text':'E = mv² (1)'}})
     path.write_text(json.dumps(answers),encoding='utf8')
     result = review('apply','DEMO+2026-4')
@@ -143,6 +161,14 @@ with tempfile.TemporaryDirectory() as tmp:
     assert result.returncode==0,result
     assert '\nE = mc² (1)\n' in (folder/'Equation test - renamed.txt').read_text(encoding='utf8')
     assert (folder/'清洗报告.md').exists()
+    book = openpyxl.load_workbook(out/'元信息统计.xlsx')
+    assert book.active['C5'].value=='Equation test: renamed'
+    assert book.active['M2'].value=='我的备注' and book.active['J2'].value=='保留'
+    dest=root/'交付'
+    assert tool('export',str(dest)).returncode==0
+    assert len(list(dest.rglob('*.pdf')))==1
+    assert (dest/'DEMO期刊语料/熟语料/Equation test - renamed.txt').exists()
+    assert tool('export',str(dest)).returncode!=0
     # Marks that the page draws as lines are restored and guarded.
     sample(root/'input/DEMO+2026-5.pdf')
     assert run()==0
@@ -174,6 +200,16 @@ with tempfile.TemporaryDirectory() as tmp:
     result = subprocess.run([sys.executable,str(root/'scripts/clean.py')],capture_output=True,text=True,encoding='utf8')
     assert result.returncode==1 and '输出文件缺失' in result.stdout and 'Traceback' not in result.stderr,result
     lost.write_bytes(text)
+    assert run()==0
+    # A malformed ledger must never silently discard notes.
+    ledger = out/'元信息统计.xlsx'
+    book = openpyxl.load_workbook(ledger)
+    book.active['L3']=book.active['L2'].value
+    book.save(ledger)
+    before = ledger.read_bytes()
+    assert run()!=0 and ledger.read_bytes()==before
+    book.active['L3']='DEMO+2026-2'
+    book.save(ledger)
     assert run()==0
     pdf.write_bytes(b'conflict')
     assert run()!=0

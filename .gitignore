@@ -7,3 +7,4 @@ output/
 reviewed/*
 !reviewed/*.md
 Thumbs.db
+tessdata/

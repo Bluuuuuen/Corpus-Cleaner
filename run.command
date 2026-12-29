@@ -16,4 +16,10 @@ if ! $PY -m pip install -q --disable-pip-version-check -r requirements.txt; then
   echo "依赖安装失败，请检查网络后重新运行。"
   exit 1
 fi
-$PY scripts/clean.py
+case "${1:-clean}" in
+  ocr) "$PY" scripts/ocr_setup.py ;;
+  clean) "$PY" scripts/clean.py ;;
+  preflight|export) "$PY" scripts/tools.py "$@" ;;
+  prepare|apply|check) "$PY" scripts/review.py "$@" ;;
+  *) echo "clean | ocr | preflight | prepare | apply | check | export"; exit 1 ;;
+esac

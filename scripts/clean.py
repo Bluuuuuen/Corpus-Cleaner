@@ -1,4 +1,5 @@
 """Local first-pass academic corpus builder."""
+import tempfile, zipfile
 import json, re, hashlib, os, shutil, sys, unicodedata
 from pathlib import Path
 import pymupdf as fitz
@@ -6,6 +7,9 @@ from openpyxl import Workbook, load_workbook
 from words import count_words
 from layout import rebuild
 import reviewed
+import ocr_setup
+
+ocr_setup.configure()
 
 ROOT = Path(__file__).resolve().parents[1]
 IN = ROOT / 'input'
@@ -20,7 +24,33 @@ def console():
             stream.reconfigure(encoding='utf8',errors='replace')
 
 def digest(p):
-    return hashlib.sha256(p.read_bytes()).hexdigest()
+    with p.open('rb') as stream:
+        return hashlib.file_digest(stream,'sha256').hexdigest()
+
+
+def atomic_write(path, content):
+    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(content)
+        except Exception:
+            f.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def verify(d,r):
+    raw = OUT/('【未清洗】'+r['journal'])/d.parent.name/d.name/r['txt']
+    gone = [str(p.relative_to(OUT)) for p in (raw,d/r['pdf'],d/r['txt']) if not p.is_file()]
+    if gone:
+        raise ValueError('输出文件缺失，未更新台账：'+'、'.join(gone))
+    if digest(raw)!=r['raw_sha256'] or digest(d/r['pdf'])!=r['sha256']:
+        raise ValueError('原始文件变化 '+str(d))
+    return raw
 
 def extract(pdf):
     raw, notes, scanned, unread = [], [], [], []
@@ -37,7 +67,7 @@ def extract(pdf):
             images = page.get_image_info()
             if images or not text.strip():
                 try:
-                    tp = page.get_textpage_ocr(language=os.getenv('OCR_LANG','eng'),full=not text.strip())
+                    tp = page.get_textpage_ocr(dpi=300 if not text.strip() else 72,language=os.getenv('OCR_LANG','eng'),full=not text.strip())
                     enriched = page.get_text(textpage=tp)
                     if not text.strip():
                         text = enriched
@@ -109,7 +139,15 @@ def build(pdf):
             raise ValueError('编号已被另一篇论文使用，请换一个编号')
         raise ValueError(f'上次输出不完整，未覆盖。请检查 output/{j}/{y}/{k}，确认无需保留后将该文件夹及【未清洗】中的同名文件夹移走，再重新运行')
     title,raw,clean,review = extract(pdf)
-    name = filename(title) or pdf.stem
+    name = safe_name(title,directory,pdf.stem,review)
+    return save_paper(pdf,directory,rawdir,j,y,k,title,name,raw,clean,review)
+
+
+def safe_name(title,directory,key,review=None):
+    rawdir = OUT/('【未清洗】'+directory.parent.parent.name)/directory.parent.name/directory.name
+    name = filename(title) or key
+    if re.fullmatch(r'(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?',name,re.I):
+        name = '_'+name
     # Windows also limits the whole path unless long paths are enabled.
     room = 255-len(str(rawdir))-len('/.txt') if os.name=='nt' else 255
     if room<40:
@@ -118,11 +156,32 @@ def build(pdf):
     if too_long(name):
         while too_long(name):
             name = name[:-1].rstrip()
-        review.append([1,None,'题名超出系统文件名长度上限，文件名已缩短'])
+        if review is not None:
+            review.append([1,None,'题名超出系统文件名长度上限，文件名已缩短'])
+    return name
+
+
+def save_paper(pdf,directory,rawdir,j,y,k,title,name,raw,clean,review):
+    with tempfile.TemporaryDirectory(dir=OUT) as tmp:
+        stage = Path(tmp)
+        dest, source = stage/'paper',stage/'raw'
+        write_paper(pdf,dest,source,j,y,k,title,name,raw,clean,review)
+        directory.parent.mkdir(parents=True,exist_ok=True)
+        rawdir.parent.mkdir(parents=True,exist_ok=True)
+        source.rename(rawdir)
+        try:
+            dest.rename(directory)
+        except Exception:
+            rawdir.rename(source)
+            raise
+
+
+def write_paper(pdf,directory,rawdir,j,y,k,title,name,raw,clean,review):
     directory.mkdir(parents=True)
     rawdir.mkdir(parents=True)
     shutil.copyfile(pdf,directory/pdf.name)
-    assert digest(pdf)==digest(directory/pdf.name)
+    if digest(pdf)!=digest(directory/pdf.name):
+        raise ValueError('PDF 复制校验失败')
     for d,t in [(directory,clean),(rawdir,raw)]:
         (d/(name+'.txt')).write_bytes(t.encode())
     record = dict(title=title, journal=j, year=int(y), number=int(k), key=pdf.stem,
@@ -131,45 +190,69 @@ def build(pdf):
                   status='已采用完整核对配置' if any('已采用人工核对' in n[2] for n in review) else '初稿，待核对', review=review)
     (directory/'record.json').write_text(json.dumps(record,ensure_ascii=False,indent=2),encoding='utf8')
 
-def index():
+def index(previous_titles=None):
     book = load_workbook(BOOK) if BOOK.exists() else Workbook()
-    sheet = book.worksheets[0]
+    sheet = book['中英对应'] if '中英对应' in book.sheetnames else book.worksheets[0]
+    if BOOK.exists() and tuple(c.value for c in sheet[1][:12])!=tuple(HEAD):
+        raise ValueError('台账表头已变更，请核对 A–L 列，原文件保留')
     sheet.title = '中英对应'
     if '细分领域' not in book.sheetnames:
         book.create_sheet('细分领域').append(['请填写自己的分类列表'])
-    old = {r[11]:r for r in sheet.iter_rows(min_row=2,values_only=True) if len(r)>=12 and r[11]}
+    old = {}
+    for row in sheet.iter_rows(min_row=2,values_only=True):
+        if all(x is None for x in row):
+            continue
+        if not row[11] or row[11] in old:
+            raise ValueError('台账归档编号为空或重复，原文件保留')
+        old[row[11]]=row
+    extra = [c.value for c in sheet[1][12:]]
     data = []
     for path in OUT.glob('*/*/*/record.json'):
         r = json.loads(path.read_text(encoding='utf8'))
         d = path.parent
-        raw = OUT/('【未清洗】'+r['journal'])/d.parent.name/d.name/r['txt']
-        gone = [str(p.relative_to(OUT)) for p in (raw,d/r['pdf'],d/r['txt']) if not p.exists()]
-        if gone:
-            raise ValueError('输出文件缺失，未更新台账：'+'、'.join(gone))
-        if digest(raw)!=r['raw_sha256'] or digest(d/r['pdf'])!=r['sha256']:
-            raise ValueError('原始文件变化 '+str(d))
+        raw = verify(d,r)
+        if r.get('clean_sha256') and r['clean_sha256'] != digest(d/r['txt']):
+            r['status']='TXT 已变动，待复核'
         clean = (d/r['txt']).read_text(encoding='utf8')
         data.append((r,raw.read_text(encoding='utf8'),clean))
     if set(old)-{r['key'] for r,_,_ in data}:
         raise ValueError('历史记录缺失，停止覆盖台账')
     sheet.delete_rows(1,sheet.max_row)
-    sheet.append(HEAD)
+    sheet.append(HEAD+extra)
     for i,(r,raw,clean) in enumerate(sorted(data,key=lambda t:(t[0]['journal'],-t[0]['year'],t[0]['number'])),1):
         row = [os.getenv('COLLECTOR',''),i,r['title'],r['year'],r['journal'],count_words(raw),count_words(clean),'论文','','核对题名、期刊全称、分类及 record.json',sum(not c.isspace() for c in clean),r['key']]
         if r['key'] in old:
             for col in (0,2,4,8,9):
+                if col==2 and old[r['key']][col]==(previous_titles or {}).get(r['key']):
+                    continue
                 row[col] = old[r['key']][col]
+            row.extend(old[r['key']][12:])
         sheet.append(row)
         for cell in sheet[i+1]:
             if cell.data_type=='f':
                 cell.data_type='s'
+    from openpyxl.styles import Font, PatternFill
+    for cell in sheet[1]:
+        cell.font = Font(bold=True,color='FFFFFF')
+        cell.fill = PatternFill('solid',fgColor='155E63')
+    sheet.auto_filter.ref = sheet.dimensions
     sheet.freeze_panes='C2'
     for col,width in zip('ABCDEFGHIJKL',[16,8,60,12,32,22,22,10,24,44,30,22]):
         sheet.column_dimensions[col].width=width
     tmp = BOOK.with_suffix('.tmp.xlsx')
     book.save(tmp)
-    assert load_workbook(tmp).worksheets[0].max_row==len(data)+1
+    check = load_workbook(tmp,read_only=True)
+    try:
+        if check['中英对应'].max_row!=len(data)+1:
+            raise ValueError('写入行数不符，已保留原表')
+    finally:
+        check.close()
     tmp.replace(BOOK)
+    from report import dashboard
+    dashboard(OUT,data)
+    missing = [r['key'] for r,_,_ in data if any('缺少图片' in n[2] for n in r['review'])]
+    if missing:
+        print(f'注意：{len(missing)} 篇原文未完整提取图中文字，详见批次概览。请检查 OCR 语言包。')
     return [(r['key'],r['status']) for r,_,_ in data]
 
 def summary(states, errors, seen):
@@ -178,6 +261,8 @@ def summary(states, errors, seen):
         print('input 文件夹中没有 PDF。请放入按 期刊简称+年份-编号.pdf 命名的论文后重新运行。')
     ready = ('已采用完整核对配置','已完成核对')
     drafts = [k for k,s in states if s not in ready]
+    if states:
+        print('可打开 output/批次概览.html 搜索、筛选和复核。')
     print(f'\n共登记 {len(states)} 篇：已核对 {len(states)-len(drafts)} 篇，初稿 {len(drafts)} 篇。结果在 output 文件夹。')
     if drafts:
         print('初稿：'+'、'.join(drafts[:20])+(' 等' if len(drafts)>20 else ''))
@@ -208,7 +293,7 @@ if __name__=='__main__':
         states = index()
     except PermissionError:
         errors.append('元信息统计.xlsx：文件正被占用，请关闭 Excel 后重新运行')
-    except ValueError as e:
+    except (ValueError,zipfile.BadZipFile,OSError,KeyError) as e:
         errors.append(f'元信息统计.xlsx：{e}')
     (OUT/'errors.log').write_text('\n'.join(errors),encoding='utf8')
     summary(states,errors,seen)

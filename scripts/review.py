@@ -43,6 +43,16 @@ GUIDE = '''# {key} 核对任务
 '''
 
 
+def page_done(answer):
+    return answer.get('ok') is True or any(
+        isinstance(answer.get(k),list) and answer[k] for k in ('keep','drop','order'))
+
+
+def answered(a):
+    return a.get('ok') is True or bool(a.get('fixes')) or any(
+        isinstance(a.get(k),str) and a[k].strip() for k in ('text','uncertain'))
+
+
 def papers(wanted):
     found = []
     for path in sorted(clean.OUT.glob('*/*/*/record.json')):
@@ -142,6 +152,10 @@ def load(d, r):
     path, c = answers_for(r)
     doc = fitz.open(d/r['pdf'])
     text, notes, info = rebuild(doc,reviewed.DEHYPHENATE,c)
+    for old,new in c.get('replacements',{}).items():
+        if old not in text:
+            notes.append([None,None,'核对配置中的原文未匹配',old[:120]])
+        text = text.replace(old,new)
     return path, c, doc, text, notes, info
 
 
@@ -155,8 +169,10 @@ def prepare(d, r):
     order = {}
     for ids,page,box,kind in info['used']:
         order.setdefault(page,[]).append((ids,box,kind))
+    if not order:
+        raise ValueError('未定位正文，须人工核对')
     last = max(order)
-    pages = [n for n in range(1,min(last+1,len(doc))+1) if str(n) not in c.get('pages',{})]
+    pages = [n for n in range(1,min(last+1,len(doc))+1) if not page_done(c.get('pages',{}).get(str(n),{}))]
     for n in pages:
         canvas = fitz.open()
         canvas.insert_pdf(doc,from_page=n-1,to_page=n-1)
@@ -176,7 +192,7 @@ def prepare(d, r):
         for i,shot in enumerate(shots[k:k+4]):
             board.insert_image(fitz.Rect(495*i,0,495*i+495,660),filename=shot)
         board.get_pixmap(dpi=72).save(out/'overview'/f'o{k//4+1:02}.png')
-    open_items = [(i,t) for i,t in info['tasks'].items() if t['kind']!='footnote' and i not in c.get('items',{})]
+    open_items = [(i,t) for i,t in info['tasks'].items() if t['kind']!='footnote' and not answered(c.get('items',{}).get(i,{})) and not c.get('items',{}).get(i,{}).get('with')]
     listing, sheet, y, number = [], None, 0, 0
     def flush():
         if sheet is not None:
@@ -199,8 +215,8 @@ def prepare(d, r):
         listing.append(f"### `{i}`（{t['kind']}，PDF 第 {t['page']} 页，s{number:02}.png）\n\n```text\n{t['text']}\n```\n")
         y += need
     flush()
-    words = [h for h in info['hyphens'] if h not in c.get('hyphens',{})]
-    feet = [f"- `{i}`（PDF 第 {t['page']} 页）：{t['text']}" for i,t in info['tasks'].items() if t['kind']=='footnote']
+    words = [h for h in info['hyphens'] if not c.get('hyphens',{}).get(h,'').strip()]
+    feet = [f"- `{i}`（PDF 第 {t['page']} 页，TXT 第 {t['line']} 行）：{t['text']}" for i,t in info['tasks'].items() if t['kind']=='footnote']
     body = GUIDE.format(key=r['key'],answers=path.relative_to(clean.ROOT).as_posix(),
                         pages='待核对页：'+('、'.join(map(str,pages)) or '无'),
                         items='\n'.join(listing) or '无', hyphens='、'.join(f'`{w}`' for w in words) or '无')
@@ -214,16 +230,24 @@ def prepare(d, r):
 def check(d, r, quiet=False):
     path, c, doc, text, notes, info = load(d,r)
     todo, person = [], []
+    if not info['used']:
+        raise ValueError('未定位正文，须人工核对')
+    for n in r['review']:
+        if '扫描页未进入' in n[2]:
+            person.append(f'第 {n[0]} 页缺少正文，须人工补录')
+
     if (d/r['txt']).read_bytes()!=text.encode():
         todo.append('TXT 与核对结果不同，请运行 apply')
-    if not c.get('title'):
+    if not c.get('title','').strip():
         todo.append('title 未填写，请按论文首页核实完整题名')
+    elif c['title'] != r['title']:
+        todo.append('核实后的题名尚未写入，请运行 apply')
     last = min(max(p for _,p,_,_ in info['used'])+1,len(doc))
-    todo += [f'第 {n} 页版面未核对' for n in range(1,last+1) if str(n) not in c.get('pages',{})]
+    todo += [f'第 {n} 页版面未核对' for n in range(1,last+1) if not page_done(c.get('pages',{}).get(str(n),{}))]
     items = c.get('items',{})
     for i,t in info['tasks'].items():
         if t['kind']=='footnote':
-            person.append(f"脚注 {i}（第 {t['page']} 页）待用户决定：{t['text'][:80]}")
+            person.append(f"脚注 {i}（PDF 第 {t['page']} 页，TXT 第 {t['line']} 行）待用户决定：{t['text']}")
             continue
         a = items.get(i)
         joined = [j for j,b in items.items() if b.get('with')==i and j in info['tasks'] and j!=i]
@@ -234,27 +258,28 @@ def check(d, r, quiet=False):
             if a['with'] not in info['tasks'] or a['with']==i or not other.get('text') or t['kind']!='formula':
                 todo.append(f"公式 {i} 的 with 指向 {a['with']}，但该任务没有填写 text")
             continue
-        if a is None or not ({'ok','text','fixes','uncertain'} & set(a)):
+        if not a or not answered(a):
             todo.append(f"公式 {i}（第 {t['page']} 页）未核对")
             continue
         gap = difference(t,a)
-        if gap and not a.get('note'):
+        if gap and not a.get('note','').strip():
             todo.append(f"公式 {i}（第 {t['page']} 页）与 PDF 字符不符：{gap}。请重看截图；确认无误时在 note 中说明原因")
         shape = structure(t,a)
-        if shape and not a.get('note'):
+        if shape and not a.get('note','').strip():
             todo.append(f"公式 {i}（第 {t['page']} 页）结构不符：{shape}。请重看截图；确认无误时在 note 中说明原因")
         if a.get('uncertain'):
             person.append(f"公式 {i}（第 {t['page']} 页）：{a['uncertain']}")
     todo += [f'答案 {i} 没有对应任务，版面改动后须重新核对' for i in items if i not in info['tasks']
              and not any(i in p['ids'] for t in info['tasks'].values() for p in t['pieces']) and not items[i].get('fixes')]
-    todo += [f'断词 {h} 未核对' for h in info['hyphens'] if h not in c.get('hyphens',{})]
+    todo += [f'断词 {h} 未核对' for h in info['hyphens'] if not c.get('hyphens',{}).get(h,'').strip()]
     todo += [f'{n[2]}：{n[3]}' for n in notes if n[2].startswith('核对配置中的')]
-    todo += [f'{g}，请补全或在 gaps 中说明原因' for g in numbering(text) if g not in c.get('gaps',{})]
+    todo += [f'{g}，请补全或在 gaps 中说明原因' for g in numbering(text) if not c.get('gaps',{}).get(g,'').strip()]
     if re.search('[\ue000-\uf8ff\ufffd]',text):
         todo.append('TXT 仍有无法识别的字符')
     state = 1 if todo else 2 if person else 0
     r['status'] = STATE[state]
-    (d/'record.json').write_text(json.dumps(r,ensure_ascii=False,indent=2),encoding='utf8')
+    r['pending'] = todo + person
+    clean.atomic_write(d/'record.json',json.dumps(r,ensure_ascii=False,indent=2).encode())
     done = [i for i,t in info['tasks'].items() if t['kind']!='footnote' and i in items]
     removed = [n[3] for n in notes if '已删除' in n[2] and len(n)>3]
     report = [f"# {r['key']} 清洗报告",'',f"- 题名：{c.get('title') or r['title']}",f'- 状态：{STATE[state]}',f'- 日期：{date.today()}',
@@ -280,20 +305,27 @@ def apply(d, r):
     target = d/r['txt']
     if r.get('clean_sha256') and clean.digest(target)!=r['clean_sha256']:
         raise SystemExit(f"{r['key']}：TXT 曾被直接修改，未覆盖。请先把修改写入 {path.name}，再删除 record.json 中的 clean_sha256")
-    target.write_bytes(text.encode())
+    if not text.strip():
+        raise ValueError('核对后正文为空，未覆盖')
     if c.get('title') and c['title']!=r['title']:
         r['title'] = c['title']
-        name = clean.filename(c['title'])+'.txt'
+        name = clean.safe_name(c['title'],d,r['key'])+'.txt'
         raw = clean.OUT/('【未清洗】'+r['journal'])/str(r['year'])/str(r['number'])
         if name!=r['txt']:
             if len(name.encode())>255 or (d/name).exists() or (raw/name).exists():
                 raise SystemExit(f"{r['key']}：无法改名为 {name}")
             target.rename(d/name)
-            (raw/r['txt']).rename(raw/name)
+            try:
+                (raw/r['txt']).rename(raw/name)
+            except OSError:
+                (d/name).rename(target)
+                raise
             r['txt'] = name
+    r['status'] = STATE[1]
+    clean.atomic_write(d/r['txt'],text.encode())
     r['clean_sha256'] = clean.digest(d/r['txt'])
-    r['review'] = notes
-    (d/'record.json').write_text(json.dumps(r,ensure_ascii=False,indent=2),encoding='utf8')
+    r['review'] = [n for n in r['review'] if any(k in n[2] for k in ('OCR','扫描','图片内','长度上限'))] + notes
+    clean.atomic_write(d/'record.json',json.dumps(r,ensure_ascii=False,indent=2).encode())
 
 
 if __name__=='__main__':
@@ -301,21 +333,40 @@ if __name__=='__main__':
     if len(sys.argv)<2 or sys.argv[1] not in ('prepare','apply','check'):
         raise SystemExit(__doc__)
     states = []
-    for d,r in papers(sys.argv[2:]):
-        full = reviewed.find(r['sha256'])
-        if full and 'abstract' in full:
-            print(f"{r['key']}：已采用完整核对配置，无需处理")
-            continue
-        if not any(p.get_text().strip() for p in fitz.open(d/r['pdf'])):
-            print(f"{r['key']}：扫描件，须全文人工清洗")
-            states.append(2)
-            continue
-        if sys.argv[1]=='prepare':
-            prepare(d,r)
-        else:
-            if sys.argv[1]=='apply':
-                apply(d,r)
-            states.append(check(d,r))
-    if sys.argv[1]=='apply':
-        clean.index()
+    selected = papers(sys.argv[2:])
+    if not selected:
+        raise SystemExit('没有归档记录，请先运行清洗程序')
+    titles = {}
+    for d,r in selected:
+        try:
+            clean.verify(d,r)
+            titles[r['key']] = r['title']
+            full = reviewed.find(r['sha256'])
+            if full and 'abstract' in full:
+                if clean.digest(d/r['txt'])!=r.get('clean_sha256'):
+                    raise ValueError('已核对的清洗文本发生变化，请复核')
+                print(f"{r['key']}：已采用完整核对配置，无需处理")
+                continue
+            if not any(p.get_text().strip() for p in fitz.open(d/r['pdf'])):
+                print(f"{r['key']}：扫描件，须全文人工清洗")
+                states.append(2)
+                continue
+            if sys.argv[1]=='prepare':
+                prepare(d,r)
+            else:
+                if sys.argv[1]=='apply':
+                    apply(d,r)
+                states.append(check(d,r))
+        except (ValueError,OSError,KeyError,TypeError,AttributeError,SystemExit) as exc:
+            if sys.argv[1] in ('check','apply'):
+                saved = json.loads((d/'record.json').read_text(encoding='utf8'))
+                saved.update(status=STATE[1],pending=[str(exc)])
+                clean.atomic_write(d/'record.json',json.dumps(saved,ensure_ascii=False,indent=2).encode())
+            print(f"{r['key']} 核对失败，请检查文件和配置：{exc}")
+            states.append(1)
+    if sys.argv[1] in ('apply','check'):
+        try:
+            clean.index(titles)
+        except (ValueError,OSError,KeyError,clean.zipfile.BadZipFile) as exc:
+            raise SystemExit(f'台账更新失败，请检查文件是否被占用或损坏：{exc}')
     sys.exit(1 if 1 in states else 2 if 2 in states else 0)

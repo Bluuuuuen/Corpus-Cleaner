@@ -4,6 +4,39 @@ Corpus-Cleaner 用于将学术论文 PDF 转换为可供语料库语言学研究
 
 本文件规定清洗文本的内容范围、格式、校对、验收与统计规则。程序输出为清洗初稿，须依照本规则与原 PDF 逐页核对，通过验收后方可作为正式语料。
 
+## 从下载到交付
+
+[下载最新 ZIP](https://github.com/Bluuuuuen/Corpus-Cleaner/archive/refs/heads/main.zip) · [核对说明](SKILL.md) · [可复制的提示词](references/prompts.md)
+
+1. 安装 Python 3.11–3.13，解压到可写目录。先用一篇带文字层的英文论文试跑。将副本命名为 DEMO+2026-1.pdf，放进 input。实际建库时请用真实期刊简称和年份。
+2. Windows 双击 run.bat。macOS 双击 run.command，若无法双击，在终端输入 `cd ` 后拖入解压目录，回车后执行 `sh run.command`。首次运行联网安装依赖，完成后打开 **output/批次概览.html**。
+3. 在浏览器中搜索题名或编号，勾选“只看未完成”，展开提取记录。点击 PDF、原文或清洗版可以对读。页面离线使用，重新运行工具后请刷新。若台账更新失败，旧概览不会更新，请先查看 output/errors.log。
+4. 用下文的 AI 流程逐页核对，再按需导出。运行脚本本身无需 AI 账号。清洗、核对和导出均在本机执行，报告只引用本地文件。若把材料交给在线 AI，需另行考虑其数据处理方式。
+
+### 常用命令
+
+在解压目录运行。Windows 命令提示符中将 `sh run.command` 换为 `run.bat`。在 PowerShell 中换为 `.\run.bat`。
+
+| 任务 | 命令 |
+|---|---|
+| 首次处理前选装英文图片识别模型 | `sh run.command ocr` |
+| 转换前检查文件名、重复内容、编号冲突、加密或损坏的 PDF | `sh run.command preflight` |
+| 生成初稿，已有相同编号及内容跳过转换 | `sh run.command` |
+| 生成单篇标注图片和任务 | `sh run.command prepare DEMO+2026-1` |
+| 应用核对配置并刷新台账 | `sh run.command apply DEMO+2026-1` |
+| 检查全部论文，更新报告和台账 | `sh run.command check` |
+| 导出已核对的论文到全新文件夹 | `sh run.command export 交付版` |
+| 连同初稿一起导出，附初稿提示 | `sh run.command export 预览版 --include-drafts` |
+
+每个期刊分别生成 `期刊简称期刊语料/生语料/`（PDF）和 `熟语料/`（清洗 TXT）。同篇两份文件用相同题名，取消年份与编号层级。导出逐份校验，不覆盖已有目录。遇到同名论文先核实题名或保留原层级。导出不包含未清洗 TXT、台账和核对配置。
+
+### 升级与故障处理
+
+- 先备份旧目录，再将 input、output 和 reviewed 中的个人文件复制到新版本对应位置。不要提交这些文件。旧初稿不会自动重做，要比较算法版本请用新的空目录试跑。
+- 更换电脑或 Python 版本时，在新解压目录重新启动，不复制 .venv。关闭 Excel 或 WPS 后重试台账更新。请保留 A–L 表头及 L 列编号。扩展列放在 M 列以后，建议使用普通文本和数值，复杂公式和自定义格式请单独备份。
+- 相同 PDF 用多个编号会造成重复统计。预检会提示，不会自动删除。直接修改的清洗 TXT 不会经 apply 覆盖，也不参与导出。先备份手工修改，再将修订写进核对配置。
+- 手工核对前请检查“未清洗文本缺少图片内的文字”等提示。OCR 缺失和清洗稿的核对状态是独立的。补装语言包后需在新目录重新提取。
+
 ## 快速使用
 
 ### 适用的 AI 工具
@@ -379,7 +412,7 @@ AI 核对测试由开发时所用的 AI（Claude Code）完成，尚未由其他
 
 使用 AI 助手时，按[操作步骤](#操作步骤)进行。
 
-运行环境为 Python 3.11 至 3.13，首次运行需联网安装依赖。处理图片文字或扫描件须另行安装 Tesseract 及相应语言包，并以环境变量 `TESSDATA_PREFIX` 指定 `tessdata` 目录；识别语言由 `OCR_LANG` 指定，默认为 `eng`。
+运行环境为 Python 3.11 至 3.13，首次运行需联网安装依赖。处理英文图片文字可在首次转换前运行 `sh run.command ocr`（Windows 用 `run.bat ocr`），从 [Tesseract 官方模型库](https://github.com/tesseract-ocr/tessdata_fast) 下载英文模型到本地 tessdata 并核对 SHA-256。仅此命令下载模型，不发送论文。使用其他语言时请安装相应语言包，以环境变量 `TESSDATA_PREFIX` 指定 `tessdata` 目录，该设置优先于本地模型；识别语言由 `OCR_LANG` 指定，默认为 `eng`。
 
 不使用 AI 助手时，按以下步骤手动运行：
 
